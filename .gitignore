@@ -11,9 +11,8 @@ c/build/
 c/*.obj
 c/src/**/*.obj
 
-# 部署参数包由 export_dfn.py 从 best_qat.pt 重新导出，不入库
-# 如需跟踪它，注释掉下面这行
-c/model/*.bin
+# 部署参数包随仓库跟踪（weights/dfn_int8.bin 与 c/model/model_int8.bin 同源，
+# 由 export_dfn.py 生成）
 
 # 截图等临时文件
 .screenshots/
