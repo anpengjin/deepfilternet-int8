@@ -1,0 +1,11 @@
+numpy==1.26.4
+scipy>=1.13
+soundfile>=0.12
+torch==2.5.0
+torchaudio==2.5.0
+onnx==1.18.0
+onnxruntime==1.19.2
+protobuf>=4.25
+ml_dtypes==0.4.0
+pesq>=0.0.4
+tqdm>=4.66
