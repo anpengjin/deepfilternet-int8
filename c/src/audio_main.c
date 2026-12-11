@@ -60,13 +60,15 @@ int main(int argc, char **argv) {
     AudioApiConfig cfg;
     cfg.model_path = model_path;
     cfg.max_samples = n_samples;
+    cfg.block_frames = argc > 4 ? atoi(argv[4]) : 0; /* 0 = 默认 32 帧/块 */
     size_t pool_bytes = 0;
     if (audio_api_get_size(&cfg, &pool_bytes) != 0) {
         fprintf(stderr, "audio_api_get_size failed\n");
         free(input);
         return 1;
     }
-    printf("pool: need %.1f KB for %d samples\n", (double)pool_bytes / 1024.0, n_samples);
+    printf("pool: %.1f KB (constant, independent of %d samples)\n",
+           (double)pool_bytes / 1024.0, n_samples);
 
     /* 3) 一次性申请连续内存池（避免运行期碎片化） */
     void *raw_pool = NULL;

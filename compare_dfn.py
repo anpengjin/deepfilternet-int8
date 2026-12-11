@@ -151,7 +151,7 @@ def main():
                              check=True, capture_output=True)
         out_txt = (res.stdout or b"").decode("utf-8", "ignore")
         est_c, _ = sf.read(c_path, dtype="float32")
-        pool_kb = re.search(r"pool: need ([0-9.]+) KB", out_txt)
+        pool_kb = re.search(r"pool: ([0-9.]+) KB", out_txt)
         c_time = re.search(r"process=([0-9.]+)s", out_txt)
 
         q16, r16, c16 = to_pcm16(est_q), to_pcm16(est_r), to_pcm16(est_c)

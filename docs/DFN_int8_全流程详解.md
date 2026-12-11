@@ -2,9 +2,9 @@
 
 > 从训练、量化、导出到 C 端推理的完整说明。面向刚接触语音降噪和模型量化的读者。
 >
-> 本文对应工程：`d:\learning\音频事件检测`
+
 > 模型：DeepFilterNet（ERB + 分组 GRU + 深度滤波）int8 版本
-> 采样率：16 kHz；FFT：512 点；帧移：256
+> 采样率：16 kHz；FFT：512 点；帧移：160（10 ms/帧，流式）
 
 ---
 
@@ -35,7 +35,7 @@
 ┌──────────────────────── Python 训练端 ────────────────────────┐
 │  干净语音 + 噪声                                               │
 │      │                                                         │
-│      ├─► STFT(512/256, hann, center=True, reflect)             │
+│      ├─► STFT(512/160, hann, center=True, reflect)             │
 │      │        │                                                 │
 │      │        ├─► ERB 32 带能量 ─► log ─► 归一化 ─► int8 特征   │
 │      │        │                                                 │
@@ -87,9 +87,9 @@
 - **采样率 16 kHz**：每秒 16000 个采样点。20 ms 就是 320 点。
 - **STFT（短时傅里叶变换）**：把长音频切成很多短帧，每帧做 FFT，得到“这一小段时间里各频率的强度”。
 - **帧长 `n_fft=512`**：每帧 512 点（32 ms）。
-- **帧移 `hop=256`**：每 256 点（16 ms）取一帧，相邻帧重叠一半。
+- **帧移 `hop=160`**：每 160 点（10 ms）取一帧，相邻帧重叠 352 点（70%）。10 ms 是语音处理的常用帧移，也让流式推理的块粒度更细。
 - **频点数 `F = n_fft/2 + 1 = 257`**：实数 FFT 的对称性使有效频点只有一半加 DC。
-- **帧数 `T = 1 + n_samples/hop`**：`center=True` 时两端补零/反射，保证覆盖整段音频。
+- **帧数 `T = 1 + n_samples/160`**：`center=True` 时两端补零/反射，保证覆盖整段音频。
 
 ### 2.2 复数谱
 
@@ -185,7 +185,7 @@ int8 版本里，`w` 和 `x` 都是 int8，乘积累加到 **int32**（不会溢
 |---|---|---|
 | 采样率 | 16000 | 输入必须是 16 kHz 单声道 |
 | `n_fft` | 512 | FFT 点数 |
-| `hop` | 256 | 帧移 |
+| `hop` | 160 | 帧移（10 ms @16 kHz） |
 | `win` | 512 | 窗长 = FFT 点数 |
 | 窗函数 | 周期 hann | `0.5 - 0.5·cos(2πn/512)` |
 | `n_freq` | 257 | `n_fft/2 + 1` |
@@ -223,10 +223,10 @@ x[c][h][w] 的地址 = ((c * H) + h) * W + w
 
 ```c
 /* audio_ainr_model.c：把第 t 帧的 [64][4] 收拢成连续的 256 维 */
-xg[cl * encF + q] = f3[((size_t)c * encF + q) * T + t];
+xg[cl * encF + q] = f3[((size_t)c * encF + q) * EW + j];
 ```
 
-每帧只搬 256 字节，`T≈126` 时总共约 32 KB，相对卷积的几百万次乘加可以忽略。用一次小 gather 换卷积的顺序访问，是划算的。
+每帧只搬 256 字节，32 帧一块共约 8 KB，相对卷积的几百万次乘加可以忽略。用一次小 gather 换卷积的顺序访问，是划算的。
 
 权重布局与 PyTorch 完全一致：
 
@@ -504,7 +504,7 @@ b' = (b - running_mean) * scale + beta
 ```
 {
   "model": state_dict,
-  "audio": {...},          # 16k/512/256
+  "audio": {...},          # 16k/512/160
   "model_cfg": {...},      # bands/groups/hidden/df...
   "norm_mean", "norm_std",
   "stage": "float" | "qat",
@@ -875,9 +875,9 @@ ci = coef_q * df_scale
 | 5 | `df_order` | 5 |
 | 6 | `df_bins` | 96 |
 | 7 | `n_fft` | 512 |
-| 8 | `hop` | 256 |
+| 8 | `hop` | 160（10 ms） |
 | 9 | `n_freq` | 257 |
-| 10 | `max_frames` | `1 + max_samples/hop`（导出时按验证样本长度） |
+| 10 | `max_frames` | `1 + max_samples/hop`（仅作记录，流式 C 端不使用） |
 | 11 | `n_lut` | 15（7 卷积 + 8 GRU 激活） |
 
 `fs[6]`：
@@ -891,7 +891,7 @@ ci = coef_q * df_scale
 [5] erb_eps
 ```
 
-**注意**：`max_frames` 是导出时写入的建议值；C 端会用调用方传入的 `max_samples` 重新计算 `T`，所以实际可处理更长音频，只要内存池够。
+**注意**：`max_frames` 只是导出时写入的建议值。流式 C 端按固定 `block_frames`（默认 32 帧 = 320 ms）分块推理，内存池与音频长度无关，因此该字段仅用于记录训练时的裁剪长度。
 
 ### 8.2 ERB 矩阵（32,896 + 1,028 字节）
 
@@ -995,7 +995,7 @@ MSVC 编译，输出 `c\build\audio_denoise.exe`。
 ### 9.3 三段式 API
 
 ```c
-AudioApiConfig cfg = { model_path, max_samples };
+AudioApiConfig cfg = { model_path, max_samples, 0 }; /* block_frames=0 → 默认 32 帧/块 */
 audio_api_get_size(&cfg, &pool_bytes);       // 1) 问需要多少内存
 pool = malloc(pool_bytes);                   // 2) 自己分配（16 字节对齐）
 audio_api_init(&api, pool, pool_bytes, &cfg); // 3) 加载模型
@@ -1004,7 +1004,17 @@ audio_api_deinit(api);                       // 5) 清理
 free(pool);                                  // 6) 释放整池
 ```
 
+配置只有三个字段：
+
+| 字段 | 含义 |
+|---|---|
+| `model_path` | int8 参数包路径 |
+| `max_samples` | 单次 `process` 允许的最大采样点数（**仅用于入参校验**） |
+| `block_frames` | 每块帧数，0 表示默认 32 帧（10 ms/帧 → 320 ms/块） |
+
 **为什么用内存池**：嵌入式/实时场景不能在运行期 `malloc`。所有内存在 init 时一次性切分，process 阶段零分配、零碎片。
+
+**为什么内存池大小与音频长度无关**：`get_size` 只依赖模型维度与 `block_frames`。STFT 用固定长度的环形缓冲，输入谱环只保留编码器需要的 `N + 12` 帧，输出谱环只保留一个块的 `N + 6` 帧。因此 10 秒和 10 分钟的音频用同一块池（约 1.3 MB），`max_samples` 不参与任何容量计算。
 
 ### 9.4 参数保护
 
@@ -1012,10 +1022,12 @@ free(pool);                                  // 6) 释放整池
 
 - 空指针；
 - `max_samples > 0`；
+- `block_frames == 0` 或 `>= 2*halo`（12 帧）；
 - 池 16 字节对齐；
 - 池大小 >= 规划值；
 - `n_samples` 在 `(n_fft/2, max_samples]`；
-- 模型维度与 STFT/common 一致。
+- 模型维度与 STFT/common 一致（`n_freq`、`hop`）；
+- init 结束自检：`audio_arena_used == plan.total_bytes`，防止分配顺序与规划漂移。
 
 任何一项不满足都返回 `-1`，不会越界写。
 
@@ -1086,62 +1098,82 @@ free(pool);                                  // 6) 释放整池
 
 ### 10.4 `src/fft/audio_fft_stft.h/.c`
 
-**职责**：与 `torch.stft(center=True, pad_mode='reflect')` 对齐的 STFT/iSTFT。
+**职责**：流式 STFT/iSTFT，与离线 `torch.stft(center=True, pad_mode='reflect')` 逐帧等价。
 
 | 函数 | 作用 |
 |---|---|
-| `audio_stft_get_size` | 常驻内存：`sizeof(AudioStft) + window[n_fft]` |
-| `audio_stft_get_scratch_size` | 临时区：`xp/acc[n+2*pad] + env[n+2*pad] + re[n_fft] + im[n_fft]`，其中 `pad=n_fft/2` |
-| `audio_stft_init` | 生成周期 hann 窗 |
-| `audio_stft_num_frames` | `T = 1 + n/hop` |
-| `audio_stft_process` | 时域 → `common->spec_re/im`，更新 `cur_frames` |
-| `audio_stft_synthesize` | `common->out_re/im` → 时域 |
+| `audio_stft_get_size` | 常驻内存：`sizeof(AudioStft) + 4*n_fft`（窗、输入环、OLA、窗能量） |
+| `audio_stft_get_scratch_size` | 临时区：`re[n_fft] + im[n_fft]` |
+| `audio_stft_init` | 分配环形缓冲并生成周期 hann 窗 |
+| `audio_stft_reset` | 清空环形缓冲与计数，复用于下一段音频 |
+| `audio_stft_analyze` | 喂入 n 个样本，凑满一帧就做一次 STFT 写入 `common` 谱环 |
+| `audio_stft_synthesize_frame` | 用一帧降噪谱做 IFFT+OLA，累满 hop 个样本就输出 |
+| `audio_stft_flush` | 尾部冲刷，输出剩余样本 |
 
-#### 分析 `audio_stft_process`
+#### 为什么是“流式”：反射填充靠喂入顺序实现
 
-1. **反射填充**：两端各补 `pad = n_fft/2`，总长 `time_len = n_samples + 2*pad`。
-   - 左边界（`i < pad`）：`xp[i] = in[pad - i]`，即 `in[-pad]` 反射到 `in[pad]`；
-   - 中间：`memcpy(xp + pad, in, n_samples)`；
-   - 右边界（`j < pad`）：`xp[pad + n_samples + j] = in[n_samples - 2 - j]`。
-2. 对每帧 `t`：
-   - 取 `xp[t*hop .. t*hop+n_fft)`；
-   - 乘 hann 窗；
-   - 做 FFT；
-   - 取前 `n_freq` 个频点写入 `spec_re/im[t*F + f]`。
-3. `common->cur_frames = T`。
+离线 `center=True` 相当于两端各反射补 `pad = n_fft/2` 点。流式版本不改缓冲、不做整段拷贝，而是由 `audio_api_process` 按顺序喂样本：
 
-**为什么刚好够**：最后一帧的结束位置是 `(T-1)*hop + n_fft`，而 `T = 1 + n/hop`，所以 `(T-1)*hop <= n`，结束位置不超过 `n + n_fft = time_len`，两端各补 `pad` 即可，不需要额外多补。
+1. 首部反射：`in[pad], in[pad-1], ..., in[1]`（倒序）；
+2. 正式信号：`in[0..n)`；
+3. 尾部反射：`in[n-2], in[n-3], ..., in[n-pad-1]`（倒序）。
 
-#### 合成 `audio_stft_synthesize`
+三段时间轴拼起来正好等于离线的 `padded` 序列，所以第 t 帧的窗内容与离线完全相同，帧号也一一对应。
 
-1. 对每帧做 IFFT，乘窗；
-2. 按 `hop` 叠加到 `padded`；
-3. 除以窗平方和（OLA 归一化）；
-4. 去掉左右 `n_fft/2`，写 `out[0..n)`。
+#### 分析 `audio_stft_analyze`
 
-每次合成先用 `env[i] = Σ_t w[i + t*hop]²` 算一遍窗平方和，再逐点 `acc/env`；分母小于 `1e-8` 时输出 0，避免边界除零。
+1. 把新样本写进长度 `n_fft` 的**环形缓冲** `inring`；
+2. 每当累计喂入样本数达到 `(t+1)*hop`，就取环形缓冲中最新 `n_fft` 点 → 乘 hann 窗 → FFT → 写 `spec_re/im`；
+3. 同时推进 `frame_idx`，并把 `spec_count` 加一（环形谱缓冲由 `common` 管理）。
+
+取窗时按 `head = (write_pos - n_fft) mod n_fft` 展开成连续拷贝，避免两段 memcpy 的边界错误。
+
+#### 合成 `audio_stft_synthesize_frame`
+
+1. 对降噪后的一帧做 IFFT，乘 hann 窗；
+2. 加进长度 `n_fft` 的 `ola` 缓冲；
+3. 同时累加窗平方和 `env`；
+4. 一段 OLA 满 `hop` 点时，用 `acc/env` 归一化并映射回输出坐标 `p - pad`，越界样本跳过（对应离线两侧被裁掉的 `pad` 点）；
+5. `audio_stft_flush` 在末尾把剩余 `n_fft` 点按单边归一化输出，保证总样本数 = `n_samples`。
+
+流式 OLA 的好处是：任一时刻只有 `n_fft` 个样本的叠加状态，不需要 `T × n_fft` 的整段缓冲。
 
 ### 10.5 `src/common/audio_common.h/.c`
 
-**职责**：跨模块共享的会话参数与缓存。
+**职责**：跨模块共享的会话参数 + 两个**定长谱环**。
 
 ```c
+#define AUDIO_STREAM_HALO 6           /* 编解码器合计时域上下文半径（帧） */
+#define AUDIO_STREAM_HIST 6           /* GRU 跨块保留的 g 帧数 */
+#define AUDIO_STREAM_BLOCK_DEFAULT 32 /* 默认每块产出帧数 */
+
 typedef struct {
-    int n_fft, hop, n_freq, max_samples, max_frames, cur_frames;
-    float *spec_re, *spec_im;   /* [max_frames][n_freq] */
-    float *out_re, *out_im;     /* [max_frames][n_freq] */
+    int n_fft, hop, n_freq;
+    int block_frames;   /* N */
+    int enc_width;      /* N + 2*halo：输入谱环容量 */
+    int dec_width;      /* N + halo  ：解码侧需要的帧数 */
+    int max_samples;    /* 仅校验 */
+
+    long long spec_head;       /* 谱环中最早帧的绝对帧号 */
+    int spec_count;            /* 谱环有效帧数 */
+    long long frames_produced; /* STFT 已产出帧总数（= T） */
+    int out_count;             /* 输出谱环待合成帧数 */
+
+    float *spec_re, *spec_im;  /* 输入谱环 [enc_width][n_freq] */
+    float *out_re, *out_im;    /* 输出谱环 [block_frames][n_freq] */
 } AudioCommon;
 ```
 
 | 函数 | 作用 |
 |---|---|
-| `audio_common_get_size` | 4 个 `n_freq*max_frames` float 缓存 + 对齐 |
-| `audio_common_init` | 从池分配 4 块，填会话参数 |
+| `audio_common_get_size` | 两个谱环（`enc_width + block_frames` 帧 × `n_freq` × 2 通道 float） |
+| `audio_common_init` | 从池分配谱环，填会话参数 |
+| `audio_common_reset` | 复位帧号与计数，保留内存 |
 | `audio_common_deinit` | 清空指针（不 free） |
 
-**为什么放 common**：STFT 写 `spec`，模型读 `spec` 写 `out`，iSTFT 读 `out`。三者通过 common 交换数据，模块之间不直接依赖。
+**为什么需要“环”而不是整段谱**：模型每次只处理一个块，块需要 `[s-halo, s+N+halo)` 这一段谱。于是输入谱只保留最近 `N + 2*halo` 帧，旧帧被覆盖；输出也只需要暂存一个块的 `N` 帧等 iSTFT 消费。容量因此只由 `block_frames` 决定。
 
-**`cur_frames`**：由 STFT 分析写入，模型和合成读取，保证同一段音频三个模块帧数一致。
+**绝对帧号**：`spec_head + spec_count - 1` 是当前最新帧号，模型按 `s` 定位每块在环中的偏移，因此所有帧号都不需要取模运算，也不会与音频长度耦合。
 
 ### 10.6 `src/ainr/audio_ainr_nn.h/.c`
 
@@ -1252,9 +1284,19 @@ typedef struct {
     AudioAinrGRU  *gru;    /* [n_gru]  */
     AudioAinrLinear df;
     AudioDfnDims dims;
-    int max_frames;
+    int8_t *hstate;       /* [n_layers][groups][hidden] GRU 隐状态 */
+    int8_t *ghist;        /* [AUDIO_STREAM_HIST][groups*hidden] g 历史环 */
+    long long gru_next;   /* 下一个待处理的绝对帧号 */
 } AudioAinrModel;
 ```
+
+`AudioAinrMeta` 是给 API 层做规划的轻量快照：维度 + `dims` + 常驻字节数，不含指针。
+
+**三个流式状态的含义**：
+
+- `hstate`：分组 GRU 的隐状态，跨块保留，新块直接从上一块的状态继续；
+- `ghist`：最近 6 帧的 GRU 输出（`g`），解码器需要 `[s-3, s+N+2]` 这段 `g`，靠它补齐块左侧历史；
+- `gru_next`：GRU 已经算到哪一帧。相邻块的 `g` 区间有重叠，用它保证每帧只递推一次。
 
 #### `read_head`
 
@@ -1295,132 +1337,135 @@ out_dim(in, k, pad, stride) = (in + 2*pad - k) / stride + 1
 
 #### `scratch_layout`
 
-用宏 `ALLOC(field, bytes)` 依次切分；`base==NULL` 时只算大小，`base!=NULL` 时写指针。这样 `get_size` 和 `process` 共用同一份布局，不会漂移。
+用宏 `ALLOC(field, bytes)` 依次切分；`base==NULL` 时只算大小，`base!=NULL` 时写指针。这样 `get_size` 和 `audio_ainr_get_scratch_size` 共用同一份布局，不会漂移。
 
-scratch 一览（`T` 为本次帧数）：
+宽度只有两个：`EW = N + 2*halo = N + 12`（编码器侧），`DW = N + halo = N + 6`（解码器侧）。
 
 | 缓冲区 | 大小（字节） | 用途 |
 |---|---|---|
-| `f0` | `bands*T` | ERB int8 特征 |
-| `f1` | `enc_ch0*enc_f0*T` | enc0 输出 |
-| `f2` | `enc_ch1*enc_f1*T` | enc1 输出 |
-| `f3` | `enc_ch2*enc_f2*T` | enc2 输出 |
-| `dec0` | `groups*hidden*T` | GRU 输出 reshape |
-| `dec1` | `dec_ch0*dec_f0*T` | dec0 输出 |
-| `dec2` | `dec_ch1*dec_f1*T` | dec1 输出 |
-| `dec3` | `dec_ch2*dec_f2*T` | dec2 输出 |
-| `mask` | `bands*T` | mask_erb |
-| `dfc` | `df_cout*T` | DF 系数 |
-| `mask_lin` | `n_freq*T*4` | 线性频点 mask（float） |
+| `f0` | `bands*EW` | ERB int8 特征 |
+| `f1` | `enc_ch0*enc_f0*EW` | enc0 输出 |
+| `f2` | `enc_ch1*enc_f1*EW` | enc1 输出 |
+| `f3` | `enc_ch2*enc_f2*EW` | enc2 输出（requant 后送 GRU） |
+| `dec0` | `groups*hidden*DW` | GRU 输出 reshape + 左侧 3 帧历史 |
+| `dec1` | `dec_ch0*dec_f0*DW` | dec0 输出 |
+| `dec2` | `dec_ch1*dec_f1*DW` | dec1 输出 |
+| `dec3` | `dec_ch2*dec_f2*DW` | dec2 输出 |
+| `mask` | `mask_f*DW` | mask_erb（一个块） |
+| `mask_lin` | `n_freq*4` | 当前帧线性频点 mask（float） |
 | `xin` | `groups*cmax` | 当前帧各组输入 |
-| `hstate` | `n_layers*groups*hidden` | 所有 GRU 状态 |
 | `zbuf/rbuf/rhbuf/nbuf` | `hidden` 各 | GRU 临时 |
 | `cat` | `cmax+hidden` | `[x,h]` 拼接 |
 | `dfx` | `groups*hidden` | DF 头输入（一帧） |
 | `dfy` | `df_cout` | DF 头输出（一帧） |
 
+注意与旧版的区别：`hstate`/`ghist` 属于模型的**常驻**内存（init 时分配），DF 系数也不再整块缓存 `dfc[df_cout][N]`，而是逐帧算、逐帧用，所以 scratch 里没有它们。
+
 #### `audio_ainr_get_size`
 
 1. 参数校验；
 2. 打开文件、`read_head`；
-3. `T = 1 + max_samples/hop`；
-4. `scan_measure`；
-5. 输出 `meta`（维度、`bytes`、`scratch_bytes`）。
+3. `scan_measure` 统计常驻内存（含 `hstate`、`ghist`）并推导 `dims`；
+4. 输出 `meta`（维度、`bytes`）。
+
+这里不再需要 `max_samples`：常驻内存与音频长度无关。
+
+#### `audio_ainr_get_scratch_size`
+
+`scratch_layout(dims, block_frames, NULL, &s)`，只返回字节数。
 
 #### `audio_ainr_init`
 
 1. 参数校验；
 2. 重新读头；
-3. 从 arena 分配：`conv[n_conv]` → `gru[n_gru]` → ERB M → col → LUT → 各层权重/偏置；
+3. 从 arena 分配：`conv[n_conv]` → `gru[n_gru]` → ERB M → col → LUT → 各层权重/偏置 → `hstate` → `ghist`；
 4. 每个 LUT 读 268 字节，`lut[i]` 指向表体；
 5. 每个 conv：读头 → 分配 `w/bias` → 读数据 → 计算 `mult = sw*s_in/s_q`；
 6. 每个 GRU：读头 → 分配 `wzr/bzr/wn/bn` → 读数据 → 计算 `mult_zr/mult_n/n_scale`；
 7. DF：读头 → 分配 `w/bias` → 读数据 → 计算 `mult`；
 8. 校验 `fread` 全部成功。
 
-**注意**：init 的分配顺序必须与 `scan_measure` 完全一致，否则 `audio_arena_used != plan.total_bytes` 自检会失败。
+**注意**：init 的分配顺序必须与 `scan_measure` 完全一致，否则 `audio_arena_used != audio_ainr_get_size` 累加结果会不一致。
 
-#### `audio_ainr_process`（7 步）
+#### `audio_ainr_reset`
 
-**第 1 步：ERB 特征**
+每段音频开始前调用：`gru_next = 0`，`hstate`、`ghist` 全部清零。
 
-```c
-for t:
-  for e:
-    acc = Σ_f M[e*F+f] * sqrt(re²+im²)
-    feat = (log(acc + erb_eps) - norm_mean) / norm_std
-    f0[e*T+t] = clamp_q(lrintf(feat / in_scale))
-```
+#### `audio_ainr_step`（单块，6 步）
 
-**第 2 步：编码器**
+设块起点为绝对帧号 `s`，`T` 为整段总帧数，`N = block_frames`，`n_out = min(N, T-s)`。
+
+**第 1 步：ERB 特征（EW 帧）**
 
 ```c
-conv2d(f0, 32, T, conv[0], f1);
-conv2d(f1, 16, T, conv[1], f2);
-conv2d(f2, 8,  T, conv[2], f3);
+for j in [0, EW):
+  fr = s - 6 + j;
+  if (fr < 0 || fr >= T) { f0[:, j] = 0; continue; }   // 越界帧补零
+  slot = fr % EW;                                      // 谱环槽位
+  feat[e] = (log(Σ_f M[e*F+f]*|X[slot][f]| + eps) - mean) / std
+  f0[e][j] = clamp(feat[e] / in_scale)
 ```
 
-然后把 `f3` 从 `conv[2].s_out` requant 到 `s_g`：
+**第 2 步：编码器 + 逐层零填充**
 
 ```c
-rq = conv[2].s_out / s_g;
-f3[i] = clamp_q(lrintf(f3[i] * rq));
+conv2d(f0,  bands,  EW, conv[0], f1);  zero_oob_cols(f1, ...);
+conv2d(f1,  enc_f0, EW, conv[1], f2);  zero_oob_cols(f2, ...);
+conv2d(f2,  enc_f1, EW, conv[2], f3);
+rq = conv[2].s_out / s_g;  f3 *= rq 并 clamp;
 ```
 
-**第 3 步：分组 GRU**
+`zero_oob_cols(buf, chan, width, frame0, T)` 把绝对帧号 `<0` 或 `>=T` 的列清零。这一步是流式正确性的关键：
 
-- 清零 `hstate`；
-- 对每帧 `t`：
-  - 把 `f3` 的 `[128][4]` 按组拆成 `[64][4]`，写入 `xin[g]`；
-  - 对每层、每组调用 `gru_cell`；
-  - 把最后一层输出写到 `dec0[(g*hidden+j)*T+t]`。
+- PyTorch 的卷积是**每层各自**在特征图外侧补零；
+- 流式只算一个窗口，窗口外的“帧”如果保留上一层算出的非零值，就不再等价于补零；
+- 所以每层卷积后都要把越界列重新清零，否则流首/流尾的偏差会通过 GRU 状态扩散到全程。
+
+`frame0` 的取法：编码器三层用 `s - halo`，解码器用 `s - 3`（解码侧只需要左侧 3 帧）。
+
+**第 3 步：分组 GRU（逐帧递推）**
+
+1. 先把 `dec0` 左侧历史段 `[s-3, gru_next)` 从 `ghist` 拷进缓冲，其余部分清零；
+2. 对 `fr` 从 `gru_next` 到 `min(s+N+2, T-1)` 逐帧：
+   - 从 `f3` 的 `[128][4]` 按组 gather 出 `xin[g]`；
+   - 每层每组调 `gru_cell`，`hstate` 原地更新；
+   - 最后一层输出写进 `dec0` 的第 `fr-(s-3)` 列，同时写进 `ghist[fr % 6]`；
+3. `gru_next = s + N + 3`。
+
+因为块之间 `g` 区间重叠 3 帧，用 `gru_next` 保证每帧只算一次，且历史值一致。
 
 **第 4 步：解码器 + mask 头**
 
 ```c
-conv2d(dec0, 4, T, conv[3], dec1);  // up=1: 4→8
-conv2d(dec1, 8, T, conv[4], dec2);  // 8→16
-conv2d(dec2, 16, T, conv[5], dec3); // 16→32
-conv2d(dec3, 32, T, conv[6], mask); // 1×1 → 1
+conv2d(dec0, enc_f2, DW, conv[3], dec1); zero_oob_cols(dec1, ...);
+conv2d(dec1, dec_f0, DW, conv[4], dec2); zero_oob_cols(dec2, ...);
+conv2d(dec2, dec_f1, DW, conv[5], dec3);
+conv2d(dec3, dec_f2, DW, conv[6], mask);
 ```
 
-**第 5 步：mask 上采样**
+**第 5 步：逐输出帧的前处理**
+
+对 `k in [0, n_out)`，帧 `t = s+k`，解码缓冲索引 `i = k + 3`：
 
 ```c
-for t, f:
-  sum = Σ_e M[e*F+f] * (mask[e*T+t] * mask_scale)
-  mask_lin[f*T+t] = sum / max(col[f], 1e-8)
+mask_lin[f] = Σ_e M[e*F+f]*(mask[e][i]*mask_scale) / max(col[f], 1e-8)
+dfx = dec0[:, i];  linear_i8(dfx, &df, dfy)   // DF 系数：一帧 960 个
 ```
 
-**第 6 步：DF 系数**
+**第 6 步：深度滤波 / 高频 mask**
 
 ```c
-for t:
-  dfx = dec0[:, t]
-  linear_i8(dfx, &df, dfy)
-  dfc[j*T+t] = dfy[j]
+for b in [0, 257):
+  if (b < df_bins)                       // 低频：复数滤波，跨帧取 t-q
+    yr = Σ_q (wr*Xr[ti] - wi*Xi[ti]),  yi = Σ_q (wr*Xi[ti] + wi*Xr[ti])
+    ti = t - q, q in [0,5)，ti<0 时跳过
+  else                                   // 高频：实数 mask
+    yr = mask_lin[b]*spec_re[t][b], yi = mask_lin[b]*spec_im[t][b]
+out_re[k][b] = yr;  out_im[k][b] = yi
+out_im[k][0] = 0;  out_im[k][256] = 0   // DC 与 Nyquist 虚部置 0
 ```
 
-**第 7 步：深度滤波**
-
-```c
-for t, b:
-  if b < df_bins:
-    for i in 0..4:
-      ti = t - i; if ti < 0 continue;
-      wr = dfc[((i*df_bins+b)*2+0)*T+t] * df_scale
-      wi = dfc[((i*df_bins+b)*2+1)*T+t] * df_scale
-      X = spec[ti][b]
-      yr += wr*Xr - wi*Xi
-      yi += wr*Xi + wi*Xr
-  else:
-    yr = mask_lin[b*T+t] * spec_re[t][b]
-    yi = mask_lin[b*T+t] * spec_im[t][b]
-  out[t][b] = (yr, yi)
-
-out[t][0].im = 0
-out[t][256].im = 0
-```
+与离线版相比，DF 系数不再按 `[cout][T]` 存整段，而是每帧现算一次（960 个 int8 乘加），换来整块 `df_cout*N` 的常量级节省，且结果完全相同（DF 头是逐帧独立的线性层）。
 
 ### 10.8 `src/api/audio_api.h/.c`
 
@@ -1430,20 +1475,23 @@ out[t][256].im = 0
 
 ```c
 struct AudioApi {
-    AudioCommon common;
-    AudioAinrModel ainr;
-    AudioStft stft;
-    float *scratch;
+    AudioCommon common;   /* 共享上下文：会话参数 + 输入/输出谱环 */
+    AudioAinrModel ainr;  /* int8 模型（常驻参数、权重、GRU 状态） */
+    AudioStft stft;       /* 流式 STFT/iSTFT 前端 */
+    float *scratch;       /* 各模块共用临时区 */
     size_t scratch_bytes;
     size_t pool_bytes;
+    int block_frames;     /* 每块帧数 N */
+    long long block_start;/* 下一个待处理块的起始帧 */
+    int flushing;         /* 1：输入已结束，允许用零帧补齐块尾 */
 };
 ```
 
 #### 规划 `audio_api_plan_build`
 
 1. `audio_ainr_get_size` → 模型常驻 + `meta`；
-2. `audio_stft_get_size` → 窗；
-3. `audio_common_get_size` → 4 个谱缓存；
+2. `audio_stft_get_size` → 窗 + 环形缓冲；
+3. `audio_common_get_size` → 输入谱环 + 输出谱环；
 4. 取 `max(stft_scratch, ainr_scratch)`；
 5. 按 `句柄 → 模型 → STFT → common → scratch` 累加，得到 `total_bytes`。
 
@@ -1454,18 +1502,28 @@ struct AudioApi {
 1. 校验（含 16 字节对齐、池大小）；
 2. `audio_arena_init`；
 3. 依次分配/初始化：句柄 → 模型 → STFT → common → scratch；
-4. 校验 `stft.n_freq == ainr.n_freq == common.n_freq`；
+4. 校验 `stft.n_freq == ainr.n_freq == common.n_freq` 且 `common.hop == ainr.hop`；
 5. 自检 `arena_used == plan.total_bytes`。
 
-#### `audio_api_process`
+#### `audio_api_process`：流式三段
 
-只做三件事：
+`process` 不再“先整段 STFT、再整段推理、再整段合成”，而是：
 
 ```c
-audio_stft_process(&api->stft, &api->common, api->scratch, in, n);
-audio_ainr_process(&api->ainr, &api->common, api->scratch);
-audio_stft_synthesize(&api->stft, &api->common, api->scratch, n, out);
+audio_common_reset(c); audio_ainr_reset(&api->ainr); audio_stft_reset(st);
+api->block_start = 0; api->flushing = 0;
+
+feed_reversed(in + pad, pad);      // 1) 首部反射
+feed(in, n_samples);               // 2) 正式信号
+feed_reversed(in + n - 2, pad);    // 3) 尾部反射
+api->flushing = 1; pump();         // 4) 冲刷：用零帧补齐块尾
+audio_stft_flush(st, out, n);      // 5) 输出尾部剩余样本
 ```
+
+- `feed` 每喂 `hop` 个样本就做一帧 STFT，然后调用 `pump`；
+- `pump` 只有在“块尾需要的上下文帧”（`s + N + halo`）都产出后才跑模型，保证卷积 halo 完整；
+- 冲刷阶段不再等上下文，用越界补零的方式处理最后不足一块的帧；
+- 整个过程 `block_start` 单调前进，谱环滚动复用，内存不增长。
 
 **模块化**：API 层不含任何算法细节，帧数、归一化、STFT 参数都在模块内部从 `common`/模型读取。
 
@@ -1478,6 +1536,14 @@ audio_stft_synthesize(&api->stft, &api->common, api->scratch, n, out);
 | `print_usage` | 打印用法 |
 | `alloc_aligned_pool` | `malloc(bytes+16)`，手动向上对齐到 16 字节，返回对齐指针和原始指针 |
 | `main` | 读 WAV → get_size → 分配池 → init → process → 写 WAV → deinit → free |
+
+**命令行**：
+
+```powershell
+audio_denoise.exe <model_int8.bin> <in.wav> <out.wav> [block_frames]
+```
+
+第 5 个参数可选：每块帧数，省略或传 0 时用默认 32 帧（320 ms）。块越大吞吐略高、延迟越大；块越小延迟越低。
 
 **为什么多申请 16 字节**：`malloc` 只保证 8/16 字节对齐（平台相关），手动对齐后可能前移最多 15 字节，所以要多留空间；释放时用原始指针。
 
@@ -1519,48 +1585,66 @@ pool (16B aligned)
 │   ├─ LUT[15][256]
 │   ├─ conv 权重 + int32 偏置
 │   ├─ GRU wzr/bzr/wn/bn
-│   └─ DF w/bias
+│   ├─ DF w/bias
+│   ├─ hstate  [2 层][2 组][128]       ← 跨块保留
+│   └─ ghist   [6 帧][2 组][128]       ← 跨块保留
 ├─ AudioStft 常驻
-│   └─ window[512]
+│   └─ window / inring / ola / env，各 512 点（4*512 float）
 ├─ AudioCommon
-│   ├─ spec_re / spec_im   [T][257]
-│   └─ out_re  / out_im    [T][257]
+│   ├─ spec_re / spec_im   [N+12][257]  ← 输入谱环
+│   └─ out_re  / out_im    [N+6][257]   ← 输出谱环
 └─ scratch（STFT 与 AINR 共用，取较大者）
-    ├─ STFT: xp/acc / env / fft re/im
-    └─ AINR: f0..f3 / dec0..dec3 / mask / dfc / mask_lin /
-             xin / hstate / z/r/rh/n / cat / dfx / dfy
+    ├─ STFT: fft re/im
+    └─ AINR: f0..f3 [EW] / dec0..dec3 [DW] / mask / mask_lin /
+             xin / z/r/rh/n / cat / dfx / dfy
 ```
 
-### 11.2 一次 process 的时序
+所有容量只由 `block_frames = N` 决定，`N=32` 时池约 1.24 MB，与音频时长完全无关。
+
+### 11.2 一次 process 的时序（流式）
 
 ```
-t0  STFT 分析
-      in[] → padded[] → 逐帧加窗 → FFT → spec_re/im
-      common.cur_frames = T
-
-t1  AINR 前向
-      spec → ERB → f0
-      f0 → enc0 → f1 → enc1 → f2 → enc2 → f3
-      f3 requant → s_g
-      f3 → GRU(2层×2组) → dec0
-      dec0 → dec1 → dec2 → dec3 → mask
-      mask → mask_lin
-      dec0 → DF 头 → dfc
-      dfc + spec + mask_lin → out_re/im
-
-t2  iSTFT 合成
-      out_re/im → 逐帧 IFFT → 乘窗 → OLA → 去边界 → out[]
+process 进入
+  ├─ 复位：common / ainr / stft 状态，block_start=0
+  ├─ 首部反射  feed_reversed(pad 点)
+  ├─ 正式信号  feed(n 点)：
+  │     每 hop 点 → STFT 分析 → spec 环写一帧
+  │                   → pump：若已产出 s+N+6 帧，则跑一个模型块 [s, s+N)
+  ├─ 尾部反射  feed_reversed(pad 点)
+  ├─ 冲刷      flushing=1；用越界补零跑完剩余块
+  └─ iSTFT 冲刷，输出尾部样本
 ```
+
+单个模型块的内部顺序（`audio_ainr_step`）：
+
+```
+spec 环 [s-6, s+N+5]
+  → ERB → f0（N+12 帧）
+  → enc0 → f1 → enc1 → f2 → enc2 → f3（每层后清零越界列）
+  → f3 requant 到 s_g
+  → GRU 逐帧递推（gru_next 起，最多到 s+N+2），写 dec0 与 ghist
+  → dec0 → dec1 → dec2 → dec3 → mask（N+6 帧）
+  → 逐帧：mask_lin + DF 头 → 深度滤波 → out 谱环 [s, s+N)
+```
+
+iSTFT 与模型交替推进：每个块产出后立即合成这 N 帧，`out` 环随即复用。
 
 ### 11.3 实测资源
 
-| 音频长度 | 内存池 | process 时间 |
-|---|---|---|
-| 1.74 s（27,861 点） | 1,992.7 KB | 约 0.08–0.13 s |
-| 2.72 s（43,468 点） | 约 2.79 MB | 约 0.14 s |
-| 7.18 s（114,958 点） | 约 5.32 MB | 约 0.31 s |
+内存池恒为 **1243 KB**（`block_frames=32`），与音频长度无关。以下是 i9-12900H / Windows 11 / MSVC `/O2 /openmp` 的实测：
 
-内存随 `T` 线性增长，主要来自 `mask_lin`、`dec*` 和 DF scratch。
+| 音频长度 | 内存池 | DSP 耗时（20 线程） | RTF | DSP 耗时（单线程） | RTF |
+|---|---|---|---|---|---|
+| 1.60 s | 1243 KB | 143 ms | 0.089 | 407 ms | 0.254 |
+| 1.74 s | 1243 KB | 163 ms | 0.094 | 424 ms | 0.244 |
+| 2.76 s | 1243 KB | 238 ms | 0.086 | 617 ms | 0.224 |
+| 7.18 s | 1243 KB | 686 ms | 0.096 | 1565 ms | 0.218 |
+
+- 单线程重复 10 次（7.18 s）：1555–1630 ms，RTF 0.220；CPU 1.597 s ≈ DSP 时间，即单核跑满
+- 多线程重复 10 次：631–697 ms，RTF 0.092；CPU 时间约 12.5 s，主要来自 OpenMP 自旋等待，不是纯计算
+- 进程峰值工作集 8.2–9.8 MB（池 1.2 MB + CRT/栈/运行时）
+
+**为什么内存恒定**：所有容量都由 `N` 推导（`EW=N+12`、`DW=N+6`），谱环与 scratch 都是定长；整段音频只是被切成 `ceil(T/N)` 个块依次流过同一组缓冲。
 
 ---
 
@@ -1582,20 +1666,20 @@ t2  iSTFT 合成
 
 | 对比 | 指标 | 结果 |
 |---|---|---|
-| C 输出 vs Python int8 参考 | SI-SDR | **97.9–104.0 dB** |
+| C 输出 vs Python int8 参考 | SI-SDR | **98.7–103.7 dB** |
 | C 输出 vs Python int8 参考 | 最大绝对差 | **3.05e-05**（= 1 个 16-bit LSB） |
 | C 输出 vs Python int8 参考 | 平均绝对差 | 约 1e-8 |
-| C 输出 vs torch-QAT | SI-SDR | 22.5–29.7 dB |
-| Python int8 vs Python QAT | SI-SDR 差 | ≤ 0.28 dB |
-| QAT vs 浮点（验证集） | SI-SDR | 15.01 vs 15.29 dB |
+| C 输出 vs torch-QAT | SI-SDR | 23.4–30.7 dB |
+| Python int8 vs Python QAT | SI-SDR 差 | ≤ 0.25 dB |
+| QAT vs 浮点（验证集） | SI-SDR | 15.30 vs 15.32 dB |
 
 **测量方法**：C 与 Python 的输出都先转成 16-bit PCM 再比较，排除写盘格式带来的差异；样本为 8 条测试音频（1.6–7.2 秒）。
 
 **解读**：
 
 - C 与参考的最大差只有 1 个 16-bit LSB，平均差约 1e-8，说明**整数实现与参考在部署精度下逐位一致**；
-- C 与 QAT 22.5–29.7 dB 是“int8 量化本身”的误差，属于正常范围；
-- QAT 只掉 0.28 dB，说明量化策略有效。
+- C 与 QAT 23–31 dB 是“int8 量化本身”的误差，属于正常范围；
+- QAT 只掉 0.02 dB，说明量化策略有效。
 
 ### 12.3 复现命令
 
@@ -1625,7 +1709,7 @@ py -3.12 compare_dfn.py
 - LUT 的输入是已经量化的 `q_pre`；
 - `lrintf` 与 `np.rint` 的舍入在 .5 边界可能差 1。
 
-25–30 dB 是正常量化误差。判断实现是否正确，要看 **C vs Python int8 参考**（97.9–104.0 dB，最大差 1 个 16-bit LSB）。
+25–30 dB 是正常量化误差。判断实现是否正确，要看 **C vs Python int8 参考**（98.7–103.7 dB，最大差 1 个 16-bit LSB）。
 
 ### Q2：为什么 bin 0 和 Nyquist 的虚部要置 0？
 
@@ -1637,7 +1721,17 @@ py -3.12 compare_dfn.py
 
 ### Q4：内存池怎么估？
 
-直接用 `audio_api_get_size`。它按最大 `max_samples` 计算，实际处理更短音频时池仍按最大值分配，但不会越界。
+直接用 `audio_api_get_size`。它只依赖模型与 `block_frames`，**与音频长度无关**：
+
+```
+常量部分 ≈ 1.24 MB（N=32）
+├─ 模型常驻   ~0.95 MB（权重 + ERB + LUT + GRU 状态/历史）
+├─ STFT 常驻   8 KB（4×512 float）
+├─ 谱环       (N+12 + N+6) × 257 × 2 × 4 B ≈ 145 KB
+└─ scratch    取 STFT 与 AINR 较大者，约 0.2 MB
+```
+
+`max_samples` 只用于 `process` 的入参校验，不参与容量计算。想改延迟/吞吐，调 `block_frames` 即可：块越小延迟越低，但 halo 占比上升、吞吐略降。
 
 ### Q5：量化掉点太多怎么办？
 

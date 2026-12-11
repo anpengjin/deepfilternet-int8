@@ -11,7 +11,7 @@ C_DIR = PROJECT_ROOT / "c"
 class AudioCfg:
     sr: int = 16000
     n_fft: int = 512
-    hop: int = 256
+    hop: int = 160  # 10 ms 帧移，流式推理粒度
     win: int = 512
     crop_sec: float = 2.0
 

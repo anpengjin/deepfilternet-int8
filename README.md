@@ -12,6 +12,7 @@ Python（训练/导出/参考实现）与 C（部署推理）输出**逐位一�
 - **全 int8 推理**：per-tensor 权重/激活、BN 折叠进卷积、激活函数 256 项 LUT、GRU 拆步量化
 - **无第三方依赖**：C 端仅标准库（含自带 FFT/iSTFT/WAV 读写），C99，MSVC/GCC 均可编译
 - **内存池化**：所有内存在 init 一次性规划切分，process 阶段零 malloc、零碎片
+- **常量内存**：分块流式推理，内存池约 1.2 MB，与音频时长无关
 - **约 0.9M 参数**，参数包仅 922 KB，含 ERB 矩阵、归一化参数、全部量化 scale 与 LUT
 - **模块化 API**：`get_size → init → process → deinit`，STFT/模型/合成三层编排
 
@@ -28,65 +29,84 @@ Python（训练/导出/参考实现）与 C（部署推理）输出**逐位一�
   → 复数 iSTFT 输出
 ```
 
-- 16 kHz 输入，STFT 512 点 / 帧移 256，帧数 `T = 1 + n_samples/256`
+- 16 kHz 输入，STFT 512 点 / 帧移 160（10 ms/帧），帧数 `T = 1 + n_samples/160`
+- **常量内存流式推理**：C 端按 `block_frames`（默认 32 帧 = 320 ms）分块推进，
+  内存池大小与音频时长无关（约 1.2 MB，含模型权重）
 - 量化：权重与激活均 per-tensor 对称 int8（LSQ），偏置 int32，
   sigmoid/tanh/ELU/ReLU 全部查表实现，递推误差通过共享 `s_g` 控制
 
 ## x86 实测开销
 
-测试环境：**Intel i9-12900H（14C/20T，2.5 GHz）/ Windows 11 / MSVC `/O2` / x64（0x8664）**
-程序为单线程纯 C99 实现；数值为 20 条真实测试音频的统计。
+测试环境：**Intel i9-12900H（14C/20T，2.5 GHz）/ Windows 11 / MSVC `/O2 /openmp` / x64（0x8664）**
+C 端按 32 帧（320 ms）一块流式推理，内存池恒定 1243 KB；数值为真实测试音频的统计。
 
-### 耗时（DSP 仅 `audio_api_process`，不含读盘与初始化）
+### 耗时（`audio_api_process`，不含读盘与初始化）
 
-| 音频时长 | DSP 耗时 | RTF（实时率） | 内存池 |
+默认 OpenMP 多线程（20 线程）：
+
+| 音频时长 | DSP 耗时 | RTF | 内存池 |
 |---:|---:|---:|---:|
-| 1.74 s | 74 ms | 0.043 | 1.99 MB |
-| 2.72 s | 116 ms | 0.043 | 2.59 MB |
-| 3.62 s | 167 ms | 0.046 | 3.15 MB |
-| 5.10 s | 214 ms | 0.042 | 4.04 MB |
-| 7.18 s | 329 ms | 0.046 | 5.32 MB |
-| 9.77 s | 379 ms | 0.039 | 6.90 MB |
+| 1.60 s | 143 ms | 0.089 | 1243 KB |
+| 1.73 s | 161 ms | 0.093 | 1243 KB |
+| 1.74 s | 163 ms | 0.094 | 1243 KB |
+| 2.72 s | 213 ms | 0.078 | 1243 KB |
+| 2.76 s | 238 ms | 0.086 | 1243 KB |
+| 3.62 s | 326 ms | 0.090 | 1243 KB |
+| 6.25 s | 576 ms | 0.092 | 1243 KB |
+| 7.18 s | 686 ms | 0.096 | 1243 KB |
 
-- **平均 RTF ≈ 0.045，即约 22 倍实时**：处理 1 s 音频仅需 ~45 ms
-- 换算成流式语义：实时播放时持续占用 **单核约 4.5%**
-- 含读 WAV、加载参数包、池分配的端到端单次运行平均 ~0.30 s（DSP 之外主要是 944 KB 参数包加载与 1.9–6.9 MB 池的 `malloc`/初始化）
+单线程（`OMP_NUM_THREADS=1`）：
+
+| 音频时长 | DSP 耗时 | RTF | 内存池 |
+|---:|---:|---:|---:|
+| 1.60 s | 407 ms | 0.254 | 1243 KB |
+| 1.73 s | 411 ms | 0.238 | 1243 KB |
+| 1.74 s | 424 ms | 0.244 | 1243 KB |
+| 2.72 s | 624 ms | 0.229 | 1243 KB |
+| 2.76 s | 617 ms | 0.224 | 1243 KB |
+| 3.62 s | 875 ms | 0.242 | 1243 KB |
+| 6.25 s | 1433 ms | 0.229 | 1243 KB |
+| 7.18 s | 1565 ms | 0.218 | 1243 KB |
+
+- **多线程平均 RTF ≈ 0.09（约 11 倍实时）**；单线程平均 RTF ≈ 0.23（约 4.3 倍实时）
+- 换算成流式语义：实时播放 1 s 音频，多线程约 90 ms、单线程约 230 ms 计算量
+- 10 次重复（7.18 s 音频）：多线程 RTF 0.092（631–697 ms），单线程 RTF 0.220（1555–1630 ms）
+- 内存池 1243 KB 与音频时长、`max_samples` 都无关，只随 `block_frames` 变化
 
 ### CPU / 内存 / 体积
 
 | 指标 | 数值 | 说明 |
 |---|---|---|
-| CPU 占用 | 单核 ~84%（持续推理时） | 单线程；回环跑 10 次实测 CPU/墙钟 = 3.063/3.628 s |
-| CPU 占用（流式） | 单核 ~4.5% | RTF 口径：实时播放 1 s 音频只需 45 ms 计算 |
-| 线程数 | 1 | 无并行，便于嵌入移植 |
-| 常驻内存（池） | 1.99 MB @ 1.7 s 音频 | 随帧数线性增长：~0.98 MB 常驻（模型+ERB+LUT）+ 缓存/scratch |
-| 常驻内存（池） | 6.90 MB @ 9.8 s 音频 | 上限由 `max_samples` 在 init 前规划确定 |
-| 进程工作集 | 12.2 MB @ 7.18 s 音频 | 池 5.3 MB + CRT/运行时开销 |
-| 可执行文件 | 190 KB | `audio_denoise.exe`（x64） |
+| CPU 占用（单线程） | 单核 ~99% | 7.18 s 音频：DSP 1.582 s / CPU 1.597 s |
+| CPU 占用（流式） | 单核等效 ~22%（单线程）/ ~9%（多线程） | RTF 口径 |
+| 线程数 | 1 或 20 | OpenMP 并行卷积；`OMP_NUM_THREADS=1` 可退化为单线程 |
+| 常驻内存（池） | **1243 KB（恒定）** | 模型+ERB+LUT+GRU 状态、谱环、scratch；与时长无关 |
+| 进程工作集 | 8.2–9.8 MB | 池 1.2 MB + CRT/运行时/栈开销 |
+| 可执行文件 | 193 KB | `audio_denoise.exe`（x64） |
 | 模型参数包 | 922 KB | `model_int8.bin`（v2 格式，运行时唯一外部依赖） |
 | QAT 权重 | 3.5 MB | `weights/best_qat.pt`（导出参数包的源头） |
-| 代码量 | C 1764 行 / Python 2079 行 | 不含文档 |
+| 代码量 | C 1885 行 / Python 2079 行 | 不含文档 |
 
 ## 数值验证
 
 | 对比 | 结果 |
 |---|---|
-| C 输出 vs Python int8 参考 | SI-SDR 97.9–104.0 dB，**最大差 1 个 16-bit LSB** |
-| Python int8 vs Python QAT | 差 ≤ 0.28 dB（量化本身误差） |
-| QAT vs 浮点（验证集） | 15.01 vs 15.29 dB |
+| C 输出 vs Python int8 参考 | SI-SDR 98.7–103.7 dB，**最大差 1 个 16-bit LSB** |
+| Python int8 vs Python QAT | 差 ≤ 0.25 dB（量化本身误差） |
+| QAT vs 浮点（验证集） | 15.30 vs 15.32 dB |
 
 降噪效果（C 端输出 vs 干净参考，测试说话人 p232 未参与训练）：
 
 | 文件 | 加噪 SI-SDR | 降噪后 SI-SDR |
 |---|---:|---:|
-| p232_001 | 15.48 dB | 22.46 dB |
-| p232_002 | 11.32 dB | 21.15 dB |
-| p232_003 | 6.74 dB | 20.91 dB |
-| p232_005 | 1.86 dB | 13.60 dB |
-| p232_010 | 0.88 dB | 7.69 dB |
-| p232_020 | 16.24 dB | 21.18 dB |
-| p232_050 | 10.48 dB | 17.07 dB |
-| p232_100 | 0.27 dB | 18.09 dB |
+| p232_001 | 15.48 dB | 24.21 dB |
+| p232_002 | 11.32 dB | 22.01 dB |
+| p232_003 | 6.74 dB | 20.99 dB |
+| p232_005 | 1.86 dB | 13.95 dB |
+| p232_010 | 0.88 dB | 8.07 dB |
+| p232_020 | 16.24 dB | 21.68 dB |
+| p232_050 | 10.48 dB | 17.45 dB |
+| p232_100 | 0.27 dB | 19.08 dB |
 
 ## 快速开始
 
@@ -100,8 +120,8 @@ python export_dfn.py
 # 编译 C 端（需 MSVC 环境）
 powershell -ExecutionPolicy Bypass -File c\build.ps1
 
-# 推理
-c\build\audio_denoise.exe c\model\model_int8.bin noisy.wav out.wav
+# 推理（第 5 个参数可选：每块帧数，省略/0 = 默认 32 帧）
+c\build\audio_denoise.exe c\model\model_int8.bin noisy.wav out.wav [block_frames]
 
 # 多样本 Python/C 对比（生成 wav 与 summary.md）
 py -3.12 compare_dfn.py
@@ -110,13 +130,17 @@ py -3.12 compare_dfn.py
 C 端 API 三段式用法（详见 `c/src/api/audio_api.h` 注释）：
 
 ```c
-AudioApiConfig cfg = { "model_int8.bin", max_samples };
-audio_api_get_size(&cfg, &pool_bytes);          // 1) 规划内存池
+/* model_path / max_samples(仅校验) / block_frames(0=默认 32 帧=320 ms) */
+AudioApiConfig cfg = { "model_int8.bin", max_samples, 0 };
+audio_api_get_size(&cfg, &pool_bytes);          // 1) 规划内存池（与音频长度无关）
 pool = malloc(pool_bytes);                      // 2) 调用方分配（16 字节对齐）
 audio_api_init(&api, pool, pool_bytes, &cfg);   // 3) 加载参数包并切分内存
 audio_api_process(api, in, n_samples, out);     // 4) 反复处理，零 malloc
 audio_api_deinit(api); free(pool);              // 5) 清理并释放整池
 ```
+
+单次处理长度上限由 `max_samples` 校验；内存池只取决于模型与 `block_frames`，
+因此一段 10 秒音频和一段 10 分钟音频使用同一块约 1.2 MB 的池。
 
 ## 仓库结构
 

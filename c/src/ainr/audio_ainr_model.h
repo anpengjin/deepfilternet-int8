@@ -2,19 +2,19 @@
 #define AUDIO_AINR_MODEL_H
 
 /* 统一前缀：audio_ + 模块前缀(ainr_)
- * DeepFilterNet int8 模型：参数包加载、内存规划与前向推理。
+ * DeepFilterNet int8 模型：参数包加载、常量内存流式前向。
  *
- * 前向流程（全部在 int8 域）：
- *   复数谱 -> ERB 特征 -> 编码器(3 conv) -> 频率压缩到 4
- *          -> 分组 GRU(2 组 x 2 层) -> 解码器(3 conv, 频率上采样到 32)
- *          -> mask 头(sigmoid) 与 DF 系数头 -> ERB mask 上采样
- *          -> 低频 5 阶复数深度滤波 / 高频实 mask -> 输出复数谱
+ * 流式前向（全部在 int8 域，按块推进）：
+ *   对每个块起点 s（每次前进 block_frames 帧）：
+ *     1) 取输入谱帧 [s-6, s+N+5]，算 ERB 特征（越界帧置 0，等价卷积零填充）；
+ *     2) 编码器 3 个卷积在 N+12 帧上计算（只用中间有效帧）；
+ *     3) 分组 GRU 逐帧递推，hidden 与最近 6 帧 g 跨块保留；
+ *     4) 解码器 3 个卷积在 N+6 帧上计算；
+ *     5) mask 头上采样 + DF 系数头 + 5 阶深度滤波，产出 N 帧输出复数谱。
  *
- * 内存模型：
- *   - audio_ainr_get_size 扫描参数包，返回常驻数据（结构体 + 权重 + ERB + LUT）池字节数，
- *     同时把前向 scratch 需求写入 meta->scratch_bytes；
- *   - audio_ainr_init 按同一顺序从内存池分配并加载；
- *   - audio_ainr_process 不分配内存，只用调用方 scratch。 */
+ * 内存模型（与音频时长无关）：
+ *   - 结构体、权重、ERB 矩阵、LUT、GRU 状态与 g 历史在 init 时从内存池分配；
+ *   - 逐块临时区由调用方 scratch 提供，大小只取决于 block_frames。 */
 
 #include "audio_ainr_nn.h"
 #include "audio_common.h"
@@ -44,41 +44,40 @@ typedef struct {
     AudioAinrGRU *gru;    /* [n_gru] */
     AudioAinrLinear df;   /* 深度滤波系数头 */
     AudioDfnDims dims;
-    int max_frames;
+    int8_t *hstate;       /* [n_layers][groups][hidden] GRU 隐状态 */
+    int8_t *ghist;        /* [AUDIO_STREAM_HIST][groups*hidden] g 历史环 */
+    long long gru_next;   /* 下一个待处理的绝对帧号 */
 } AudioAinrModel;
 
 typedef struct {
     int n_conv, n_gru, groups, hidden, bands, df_order, df_bins;
     int n_fft, hop, n_freq;
-    int max_frames;       /* = 1 + max_samples/hop */
-    int channels;         /* 最大通道数（调试用） */
-    size_t bytes;         /* 常驻数据所需池字节数 */
-    size_t scratch_bytes; /* 前向所需临时区字节数 */
+    int channels;   /* 最大通道数（调试用） */
+    size_t bytes;   /* 常驻数据所需池字节数 */
+    AudioDfnDims dims;
 } AudioAinrMeta;
 
-/* 扫描 int8 参数包并计算初始化所需内存（常驻部分）与前向 scratch。
- * 参数：path 参数包路径；max_samples 单次处理最大采样点数；
- *       meta 输出模型维度信息（可为 NULL）；bytes 输出常驻字节数。
- * 返回：0 成功；文件损坏/版本不匹配/参数非法返回 -1。 */
-int audio_ainr_get_size(const char *path, int max_samples, AudioAinrMeta *meta, size_t *bytes);
+/* 扫描 int8 参数包并计算初始化所需内存（常驻部分）。
+ * 参数：path 参数包路径；meta 输出模型维度信息（可为 NULL）；bytes 输出常驻字节数。
+ * 返回：0 成功；文件损坏/版本不匹配返回 -1。 */
+int audio_ainr_get_size(const char *path, AudioAinrMeta *meta, size_t *bytes);
 
-/* 返回前向所需临时工作区字节数（由 audio_ainr_get_size 预先计算）。
- * 参数：meta 来自 audio_ainr_get_size；bytes 输出字节数。
- * 返回：0 成功；meta 非法返回 -1。 */
-int audio_ainr_get_scratch_size(const AudioAinrMeta *meta, size_t *bytes);
+/* 返回一个块所需临时工作区字节数。
+ * 参数：meta 来自 audio_ainr_get_size；block_frames 每块帧数；bytes 输出字节数。 */
+int audio_ainr_get_scratch_size(const AudioAinrMeta *meta, int block_frames, size_t *bytes);
 
-/* 在内存池上初始化模型：读取参数包、分配层结构与权重。
- * 参数：m 调用方提供的模型结构体；path 参数包；max_samples 单次最大采样点数；
- *       arena 已初始化的内存池。
- * 返回：0 成功；文件损坏或内存不足返回 -1。失败时由调用方回收整池即可。 */
-int audio_ainr_init(AudioAinrModel *m, const char *path, int max_samples, AudioArena *arena);
+/* 在内存池上初始化模型：读取参数包、分配层结构与权重、GRU 状态缓冲。 */
+int audio_ainr_init(AudioAinrModel *m, const char *path, AudioArena *arena);
 
-/* 清空模型句柄（不释放内存池）。参数 m 可为 NULL。 */
+/* 清空模型句柄（不释放内存池）。 */
 void audio_ainr_deinit(AudioAinrModel *m);
 
-/* 整段前向：读 common->spec_re/spec_im，写 common->out_re/out_im。
- * 参数：m 已初始化模型；common 共享上下文；scratch 临时工作区（大小见 meta->scratch_bytes）。
- * 返回：0 成功；参数非法、维度不匹配或帧数越界返回 -1。 */
-int audio_ainr_process(const AudioAinrModel *m, AudioCommon *common, float *scratch);
+/* 复位流式状态：GRU 隐状态与 g 历史清零，帧指针归零。 */
+void audio_ainr_reset(AudioAinrModel *m);
+
+/* 处理一个块：从帧 s 开始，产出帧 [s, s+N)（末尾不足 N 帧时按实际帧数）。
+ * 参数：m 已初始化；common 提供输入谱环与输出谱环；scratch 临时区；s 块起始帧号。
+ * 返回：0 成功；参数非法或维度不匹配返回 -1。 */
+int audio_ainr_step(AudioAinrModel *m, AudioCommon *c, float *scratch, long long s);
 
 #endif
