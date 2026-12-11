@@ -1,4 +1,5 @@
 #include "audio_ainr_model.h"
+#include "audio_error.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -25,9 +26,9 @@ typedef struct {
     int8_t *dfx, *dfy; /* DF 系数头输入/输出（逐帧） */
 } AudioDfnScratch;
 
-/* 从文件读取固定字节数，成功返回 0。 */
+/* 从文件读取固定字节数，成功返回 AUDIO_OK；读取不足返回 AUDIO_AINR_ERROR_IO。 */
 static int rd(FILE *f, void *buf, size_t bytes) {
-    return fread(buf, 1, bytes, f) == bytes ? 0 : -1;
+    return fread(buf, 1, bytes, f) == bytes ? AUDIO_OK : AUDIO_AINR_ERROR_IO;
 }
 
 /* 对齐累加：与 audio_arena_alloc 的 16 字节对齐规则保持一致。 */
@@ -48,32 +49,39 @@ static inline int clamp_q(int v) {
 /* ---------------- 参数保护性校验 ---------------- */
 
 static int audio_ainr_get_size_args_check(const char *path, const size_t *bytes) {
-    if (!path || path[0] == '\0' || !bytes) return -1;
-    return 0;
+    if (!path || path[0] == '\0' || !bytes) return AUDIO_AINR_ERROR_PARAM;
+    return AUDIO_OK;
 }
 
-static int audio_ainr_init_args_check(const AudioAinrModel *m, const char *path,
+static int audio_ainr_init_args_check(const AudioAinrModel *model_module, const char *path,
                                       const AudioArena *arena) {
-    if (!m || !path || path[0] == '\0' || !arena) return -1;
-    return 0;
+    if (!model_module || !path || path[0] == '\0' || !arena) return AUDIO_AINR_ERROR_PARAM;
+    return AUDIO_OK;
 }
 
 static int audio_ainr_scratch_args_check(const AudioAinrMeta *meta, int block_frames,
                                          const size_t *bytes) {
-    if (!meta || !bytes) return -1;
-    if (meta->bands <= 0 || meta->n_freq <= 0 || block_frames <= 0) return -1;
-    if (block_frames < 2 * AUDIO_STREAM_HALO) return -1;
-    return 0;
+    if (!meta || !bytes) return AUDIO_AINR_ERROR_PARAM;
+    if (meta->bands <= 0 || meta->n_freq <= 0 || block_frames <= 0) return AUDIO_AINR_ERROR_PARAM;
+    if (block_frames < 2 * AUDIO_STREAM_HALO) return AUDIO_AINR_ERROR_PARAM;
+    return AUDIO_OK;
 }
 
-static int audio_ainr_step_args_check(const AudioAinrModel *m, const AudioCommon *c,
-                                      const float *scratch) {
-    if (!m || !c || !scratch) return -1;
-    if (!c->spec_re || !c->spec_im || !c->out_re || !c->out_im) return -1;
-    if (c->n_freq != m->n_freq) return -1;
-    if (!m->conv || !m->gru || !m->erb_M || !m->erb_col || !m->luts || !m->df.w) return -1;
-    if (!m->hstate || !m->ghist) return -1;
-    return 0;
+static int audio_ainr_apply_args_check(const AudioAinrModel *model_module,
+                                       const AudioCommon *common_module,
+                                       const float *scratch) {
+    if (!model_module || !common_module || !scratch) return AUDIO_AINR_ERROR_PARAM;
+    if (!common_module->spec_re || !common_module->spec_im) return AUDIO_AINR_ERROR_PARAM;
+    if (!common_module->out_re || !common_module->out_im) return AUDIO_AINR_ERROR_PARAM;
+    if (common_module->n_freq != model_module->n_freq) return AUDIO_AINR_ERROR_PARAM;
+    if (!model_module->conv || !model_module->gru || !model_module->erb_M) {
+        return AUDIO_AINR_ERROR_PARAM;
+    }
+    if (!model_module->erb_col || !model_module->luts || !model_module->df.w) {
+        return AUDIO_AINR_ERROR_PARAM;
+    }
+    if (!model_module->hstate || !model_module->ghist) return AUDIO_AINR_ERROR_PARAM;
+    return AUDIO_OK;
 }
 
 /* ---------------- scratch 布局 ---------------- */
@@ -121,9 +129,9 @@ static int read_head(FILE *f, AudioAinrHead *h) {
     int32_t ver;
     int32_t hdr[12];
     float fs[6];
-    if (rd(f, &magic, 4) || rd(f, &ver, 4)) return -1;
-    if (magic != AUDIO_AINR_MAGIC || ver != AUDIO_AINR_VERSION) return -1;
-    if (rd(f, hdr, sizeof(hdr)) || rd(f, fs, sizeof(fs))) return -1;
+    if (rd(f, &magic, 4) || rd(f, &ver, 4)) return AUDIO_AINR_ERROR_IO;
+    if (magic != AUDIO_AINR_MAGIC || ver != AUDIO_AINR_VERSION) return AUDIO_AINR_ERROR_FORMAT;
+    if (rd(f, hdr, sizeof(hdr)) || rd(f, fs, sizeof(fs))) return AUDIO_AINR_ERROR_IO;
     h->n_conv = hdr[0];
     h->n_gru = hdr[1];
     h->groups = hdr[2];
@@ -143,16 +151,22 @@ static int read_head(FILE *f, AudioAinrHead *h) {
     h->df_scale = fs[4];
     h->erb_eps = fs[5];
 
-    if (h->n_conv < 1 || h->n_gru < 1 || h->groups < 1 || h->hidden < 1) return -1;
-    if (h->bands < 1 || h->df_order < 1 || h->df_bins < 1 || h->n_lut < 1) return -1;
-    if (h->n_fft <= 0 || h->hop <= 0 || h->n_freq != h->n_fft / 2 + 1) return -1;
-    if (h->n_gru % h->groups != 0) return -1;
-    if (h->df_bins > h->n_freq) return -1;
+    if (h->n_conv < 1 || h->n_gru < 1 || h->groups < 1 || h->hidden < 1) {
+        return AUDIO_AINR_ERROR_FORMAT;
+    }
+    if (h->bands < 1 || h->df_order < 1 || h->df_bins < 1 || h->n_lut < 1) {
+        return AUDIO_AINR_ERROR_FORMAT;
+    }
+    if (h->n_fft <= 0 || h->hop <= 0 || h->n_freq != h->n_fft / 2 + 1) {
+        return AUDIO_AINR_ERROR_FORMAT;
+    }
+    if (h->n_gru % h->groups != 0) return AUDIO_AINR_ERROR_FORMAT;
+    if (h->df_bins > h->n_freq) return AUDIO_AINR_ERROR_FORMAT;
     if (h->norm_std <= 0.0f || h->in_scale <= 0.0f || h->mask_scale <= 0.0f ||
         h->df_scale <= 0.0f || h->erb_eps <= 0.0f) {
-        return -1;
+        return AUDIO_AINR_ERROR_FORMAT;
     }
-    return 0;
+    return AUDIO_OK;
 }
 
 typedef struct {
@@ -160,141 +174,213 @@ typedef struct {
     float sw_w, s_in, s_q, s_out;
 } ConvMeta;
 
-static int read_conv_meta(FILE *f, ConvMeta *c) {
+/* 读取单个卷积的元数据。
+ * 返回：AUDIO_OK 成功；读取失败返回 AUDIO_AINR_ERROR_IO；字段非法返回 AUDIO_AINR_ERROR_FORMAT。 */
+static int read_conv_meta(FILE *f, ConvMeta *meta) {
     int32_t a[10];
     float b[4];
-    if (rd(f, a, sizeof(a)) || rd(f, b, sizeof(b))) return -1;
-    c->cout = a[0]; c->cin = a[1]; c->kh = a[2]; c->kw = a[3];
-    c->pad_h = a[4]; c->pad_w = a[5]; c->sh = a[6]; c->sw = a[7];
-    c->up = a[8]; c->act_lut = a[9];
-    c->sw_w = b[0]; c->s_in = b[1]; c->s_q = b[2]; c->s_out = b[3];
-    if (c->cout <= 0 || c->cin <= 0 || c->kh <= 0 || c->kw <= 0) return -1;
-    if (c->sh <= 0 || c->sw <= 0 || c->sw_w <= 0.0f || c->s_in <= 0.0f ||
-        c->s_q <= 0.0f || c->s_out <= 0.0f) {
-        return -1;
+    if (rd(f, a, sizeof(a)) || rd(f, b, sizeof(b))) return AUDIO_AINR_ERROR_IO;
+    meta->cout = a[0]; meta->cin = a[1]; meta->kh = a[2]; meta->kw = a[3];
+    meta->pad_h = a[4]; meta->pad_w = a[5]; meta->sh = a[6]; meta->sw = a[7];
+    meta->up = a[8]; meta->act_lut = a[9];
+    meta->sw_w = b[0]; meta->s_in = b[1]; meta->s_q = b[2]; meta->s_out = b[3];
+    if (meta->cout <= 0 || meta->cin <= 0 || meta->kh <= 0 || meta->kw <= 0) {
+        return AUDIO_AINR_ERROR_FORMAT;
     }
-    if (c->act_lut < 0) return -1;
-    return 0;
+    if (meta->sh <= 0 || meta->sw <= 0 || meta->sw_w <= 0.0f || meta->s_in <= 0.0f ||
+        meta->s_q <= 0.0f || meta->s_out <= 0.0f) {
+        return AUDIO_AINR_ERROR_FORMAT;
+    }
+    if (meta->act_lut < 0) return AUDIO_AINR_ERROR_FORMAT;
+    return AUDIO_OK;
+}
+
+/* 参数区（conv/gru 结构数组 + ERB 矩阵 + 列和 + LUT）字节数。
+ * 参数：head 参数包头部。
+ * 返回：对齐后的字节数。 */
+static size_t measure_param_bytes(const AudioAinrHead *head) {
+    size_t used = 0;
+    used = add_alloc(used, (size_t)head->n_conv * sizeof(AudioAinrConv));
+    used = add_alloc(used, (size_t)head->n_gru * sizeof(AudioAinrGRU));
+    used = add_alloc(used, (size_t)head->bands * head->n_freq * sizeof(float));
+    used = add_alloc(used, (size_t)head->n_freq * sizeof(float));
+    used = add_alloc(used, (size_t)head->n_lut * 256);
+    return used;
+}
+
+/* 跳过 ERB 矩阵、列和与全部 LUT。
+ * 参数：f 已定位到 ERB 区；head 参数包头部。
+ * 返回：AUDIO_OK 成功；读取/定位失败返回 AUDIO_AINR_ERROR_IO。 */
+static int skip_erb_and_luts(FILE *f, const AudioAinrHead *head) {
+    if (fseek(f, (long)((size_t)head->bands * head->n_freq * sizeof(float) +
+                        (size_t)head->n_freq * sizeof(float)), SEEK_CUR) != 0) {
+        return AUDIO_AINR_ERROR_IO;
+    }
+    for (int i = 0; i < head->n_lut; ++i) {
+        int32_t act;
+        float sc[2];
+        if (rd(f, &act, 4) || rd(f, sc, sizeof(sc))) return AUDIO_AINR_ERROR_IO;
+        if (fseek(f, 256, SEEK_CUR) != 0) return AUDIO_AINR_ERROR_IO;
+    }
+    return AUDIO_OK;
+}
+
+/* 扫描 7 层卷积：推导各层输出维度并累加权重/偏置字节数。
+ * 参数：f 已定位到卷积区；head 头部；used 字节数累加；dims 输出维度。
+ * 返回：AUDIO_OK 成功；格式非法返回 AUDIO_AINR_ERROR_FORMAT；读取失败返回 AUDIO_AINR_ERROR_IO。 */
+static int scan_conv_layers(FILE *f, const AudioAinrHead *head, size_t *used,
+                            AudioDfnDims *dims) {
+    for (int i = 0; i < head->n_conv; ++i) {
+        ConvMeta meta;
+        int ret = read_conv_meta(f, &meta);
+        if (ret != AUDIO_OK) {
+            return ret;
+        }
+        int in_height;
+        if (i == 0) in_height = head->bands;
+        else if (i < 3) in_height = dims->enc_f[i - 1];
+        else if (i == 3) in_height = dims->enc_f[2];
+        else if (i < 6) in_height = dims->dec_f[i - 4];
+        else in_height = dims->dec_f[2];
+        const int up_height = meta.up ? in_height * 2 : in_height;
+        const int out_height = out_dim(up_height, meta.kh, meta.pad_h, meta.sh);
+        if (out_height <= 0 || in_height <= 0) return AUDIO_AINR_ERROR_FORMAT;
+        if (i < 3) {
+            dims->enc_ch[i] = meta.cout;
+            dims->enc_f[i] = out_height;
+        } else if (i < 6) {
+            dims->dec_ch[i - 3] = meta.cout;
+            dims->dec_f[i - 3] = out_height;
+        } else {
+            dims->mask_f = out_height;
+        }
+        const size_t weight_bytes = (size_t)meta.cout * meta.cin * meta.kh * meta.kw;
+        const size_t bias_bytes = (size_t)meta.cout * sizeof(int32_t);
+        *used = add_alloc(*used, weight_bytes);
+        *used = add_alloc(*used, bias_bytes);
+        if (fseek(f, (long)(weight_bytes + bias_bytes), SEEK_CUR) != 0) {
+            return AUDIO_AINR_ERROR_IO;
+        }
+    }
+    return AUDIO_OK;
+}
+
+/* 扫描 GRU 层：校验 hidden 并累加权重/偏置字节数。
+ * 参数：f 已定位到 GRU 区；head 头部；used 字节数累加。
+ * 返回：AUDIO_OK 成功；格式非法返回 AUDIO_AINR_ERROR_FORMAT；读取失败返回 AUDIO_AINR_ERROR_IO。 */
+static int scan_gru_layers(FILE *f, const AudioAinrHead *head, size_t *used) {
+    for (int i = 0; i < head->n_gru; ++i) {
+        int32_t meta[4];
+        float params[7];
+        if (rd(f, meta, sizeof(meta)) || rd(f, params, sizeof(params))) {
+            return AUDIO_AINR_ERROR_IO;
+        }
+        const int cin = meta[0], hidden = meta[1];
+        if (cin <= 0 || hidden != head->hidden) return AUDIO_AINR_ERROR_FORMAT;
+        const size_t cat = (size_t)cin + hidden;
+        const size_t wzr = (size_t)(2 * hidden) * cat;
+        const size_t wnn = (size_t)hidden * cat;
+        *used = add_alloc(*used, wzr);
+        *used = add_alloc(*used, (size_t)(2 * hidden) * sizeof(int32_t));
+        *used = add_alloc(*used, wnn);
+        *used = add_alloc(*used, (size_t)hidden * sizeof(int32_t));
+        if (fseek(f, (long)(wzr + (size_t)(2 * hidden) * 4 + wnn +
+                            (size_t)hidden * 4), SEEK_CUR) != 0) {
+            return AUDIO_AINR_ERROR_IO;
+        }
+    }
+    return AUDIO_OK;
+}
+
+/* 扫描 DF 系数头。
+ * 参数：f 已定位到 DF 区；head 头部；used 字节数累加；dims 维度。
+ * 返回：AUDIO_OK 成功；格式非法返回 AUDIO_AINR_ERROR_FORMAT；读取失败返回 AUDIO_AINR_ERROR_IO。 */
+static int scan_df_head(FILE *f, const AudioAinrHead *head, size_t *used,
+                        const AudioDfnDims *dims) {
+    int32_t meta[2];
+    float params[3];
+    if (rd(f, meta, sizeof(meta)) || rd(f, params, sizeof(params))) {
+        return AUDIO_AINR_ERROR_IO;
+    }
+    if (meta[0] != dims->df_cout || meta[1] != head->groups * head->hidden) {
+        return AUDIO_AINR_ERROR_FORMAT;
+    }
+    const size_t weight_bytes = (size_t)meta[0] * meta[1];
+    *used = add_alloc(*used, weight_bytes);
+    *used = add_alloc(*used, (size_t)meta[0] * sizeof(int32_t));
+    return AUDIO_OK;
 }
 
 /* 扫描参数包：测量常驻内存并推导层维度。不写任何内存。 */
-static int scan_measure(FILE *f, const AudioAinrHead *h, size_t *out_used,
+static int scan_measure(FILE *f, const AudioAinrHead *head, size_t *out_used,
                         AudioDfnDims *dims) {
-    size_t used = 0;
-    const int n_layers = h->n_gru / h->groups;
-    used = add_alloc(used, (size_t)h->n_conv * sizeof(AudioAinrConv));
-    used = add_alloc(used, (size_t)h->n_gru * sizeof(AudioAinrGRU));
-    used = add_alloc(used, (size_t)h->bands * h->n_freq * sizeof(float));
-    used = add_alloc(used, (size_t)h->n_freq * sizeof(float));
-    used = add_alloc(used, (size_t)h->n_lut * 256);
-
-    if (fseek(f, (long)((size_t)h->bands * h->n_freq * sizeof(float) +
-                        (size_t)h->n_freq * sizeof(float)), SEEK_CUR) != 0) {
-        return -1;
-    }
-    for (int i = 0; i < h->n_lut; ++i) {
-        int32_t act;
-        float sc[2];
-        if (rd(f, &act, 4) || rd(f, sc, sizeof(sc))) return -1;
-        if (fseek(f, 256, SEEK_CUR) != 0) return -1;
+    size_t used = measure_param_bytes(head);
+    const int n_layers = head->n_gru / head->groups;
+    int ret = skip_erb_and_luts(f, head);
+    if (ret != AUDIO_OK) {
+        return ret;
     }
 
-    dims->bands = h->bands;
-    dims->n_freq = h->n_freq;
-    dims->groups = h->groups;
-    dims->hidden = h->hidden;
+    dims->bands = head->bands;
+    dims->n_freq = head->n_freq;
+    dims->groups = head->groups;
+    dims->hidden = head->hidden;
     dims->n_layers = n_layers;
 
-    int maxch = 1;
-    for (int i = 0; i < h->n_conv; ++i) {
-        ConvMeta c;
-        if (read_conv_meta(f, &c) != 0) return -1;
-        int inH;
-        if (i == 0) inH = h->bands;
-        else if (i < 3) inH = dims->enc_f[i - 1];
-        else if (i == 3) inH = dims->enc_f[2];
-        else if (i < 6) inH = dims->dec_f[i - 4];
-        else inH = dims->dec_f[2];
-        int hin = c.up ? inH * 2 : inH;
-        int outH = out_dim(hin, c.kh, c.pad_h, c.sh);
-        if (outH <= 0 || inH <= 0) return -1;
-        if (i < 3) { dims->enc_ch[i] = c.cout; dims->enc_f[i] = outH; }
-        else if (i < 6) { dims->dec_ch[i - 3] = c.cout; dims->dec_f[i - 3] = outH; }
-        else dims->mask_f = outH;
-        if (c.cout > maxch) maxch = c.cout;
-
-        size_t wb = (size_t)c.cout * c.cin * c.kh * c.kw;
-        used = add_alloc(used, wb);
-        used = add_alloc(used, (size_t)c.cout * sizeof(int32_t));
-        if (fseek(f, (long)(wb + (size_t)c.cout * sizeof(int32_t)), SEEK_CUR) != 0) return -1;
+    ret = scan_conv_layers(f, head, &used, dims);
+    if (ret != AUDIO_OK) {
+        return ret;
     }
-    if (h->n_conv < 7) return -1;
-    dims->df_cout = 2 * h->df_order * h->df_bins;
-    int cpg = dims->enc_ch[2] / h->groups;
-    if (cpg <= 0 || dims->enc_f[2] <= 0) return -1;
+    if (head->n_conv < 7) return AUDIO_AINR_ERROR_FORMAT;
+    dims->df_cout = 2 * head->df_order * head->df_bins;
+    const int cpg = dims->enc_ch[2] / head->groups;
+    if (cpg <= 0 || dims->enc_f[2] <= 0) return AUDIO_AINR_ERROR_FORMAT;
     dims->cmax = cpg * dims->enc_f[2];
     if (dims->hidden > dims->cmax) dims->cmax = dims->hidden;
-    if (dims->groups * dims->hidden != cpg * dims->enc_f[2]) return -1;
-    if (dims->mask_f != h->bands) return -1;
+    if (dims->groups * dims->hidden != cpg * dims->enc_f[2]) return AUDIO_AINR_ERROR_FORMAT;
+    if (dims->mask_f != head->bands) return AUDIO_AINR_ERROR_FORMAT;
 
-    for (int i = 0; i < h->n_gru; ++i) {
-        int32_t a[4];
-        float b[7];
-        if (rd(f, a, sizeof(a)) || rd(f, b, sizeof(b))) return -1;
-        int cin = a[0], hidden = a[1];
-        if (cin <= 0 || hidden != h->hidden) return -1;
-        size_t cat = (size_t)cin + hidden;
-        size_t wzr = (size_t)(2 * hidden) * cat;
-        size_t wnn = (size_t)hidden * cat;
-        used = add_alloc(used, wzr);
-        used = add_alloc(used, (size_t)(2 * hidden) * sizeof(int32_t));
-        used = add_alloc(used, wnn);
-        used = add_alloc(used, (size_t)hidden * sizeof(int32_t));
-        if (fseek(f, (long)(wzr + (size_t)(2 * hidden) * 4 + wnn +
-                            (size_t)hidden * 4), SEEK_CUR) != 0) {
-            return -1;
-        }
+    ret = scan_gru_layers(f, head, &used);
+    if (ret != AUDIO_OK) {
+        return ret;
     }
-
-    {
-        int32_t a[2];
-        float b[3];
-        if (rd(f, a, sizeof(a)) || rd(f, b, sizeof(b))) return -1;
-        if (a[0] != dims->df_cout || a[1] != dims->groups * dims->hidden) return -1;
-        size_t wb = (size_t)a[0] * a[1];
-        used = add_alloc(used, wb);
-        used = add_alloc(used, (size_t)a[0] * sizeof(int32_t));
+    ret = scan_df_head(f, head, &used, dims);
+    if (ret != AUDIO_OK) {
+        return ret;
     }
 
     /* GRU 流式状态 */
     used = add_alloc(used, (size_t)n_layers * dims->groups * dims->hidden);
     used = add_alloc(used, (size_t)AUDIO_STREAM_HIST * dims->groups * dims->hidden);
-
-    (void)maxch;
     *out_used = audio_mem_align_up(used, AUDIO_MEM_ALIGN);
-    return 0;
+    return AUDIO_OK;
 }
 
 int audio_ainr_get_size(const char *path, AudioAinrMeta *meta, size_t *bytes) {
-    if (audio_ainr_get_size_args_check(path, bytes) != 0) return -1;
+    int ret = audio_ainr_get_size_args_check(path, bytes);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
     FILE *f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "cannot open model: %s\n", path);
-        return -1;
+        return AUDIO_AINR_ERROR_IO;
     }
     AudioAinrHead h;
-    if (read_head(f, &h) != 0) {
+    ret = read_head(f, &h);
+    if (ret != AUDIO_OK) {
         fprintf(stderr, "bad model header\n");
         fclose(f);
-        return -1;
+        return ret;
     }
     AudioDfnDims dims;
     memset(&dims, 0, sizeof(dims));
     size_t used = 0;
-    if (scan_measure(f, &h, &used, &dims) != 0) {
+    ret = scan_measure(f, &h, &used, &dims);
+    if (ret != AUDIO_OK) {
         fprintf(stderr, "truncated model file\n");
         fclose(f);
-        return -1;
+        return ret;
     }
     fclose(f);
 
@@ -319,55 +405,69 @@ int audio_ainr_get_size(const char *path, AudioAinrMeta *meta, size_t *bytes) {
         meta->dims = dims;
     }
     *bytes = used;
-    return 0;
+    return AUDIO_OK;
 }
 
 int audio_ainr_get_scratch_size(const AudioAinrMeta *meta, int block_frames, size_t *bytes) {
-    if (audio_ainr_scratch_args_check(meta, block_frames, bytes) != 0) return -1;
+    int ret = audio_ainr_scratch_args_check(meta, block_frames, bytes);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
     AudioDfnScratch dummy;
     *bytes = scratch_layout(&meta->dims, block_frames, NULL, &dummy);
-    return 0;
+    return AUDIO_OK;
 }
 
 /* ---------------- 加载 ---------------- */
 
+/* 读取并分配单层卷积权重。
+ * 返回：AUDIO_OK 成功；格式非法返回 AUDIO_AINR_ERROR_FORMAT；读取失败返回 AUDIO_AINR_ERROR_IO；
+ *       内存不足返回 AUDIO_AINR_ERROR_MEM。 */
 static int load_conv(FILE *f, AudioAinrConv *L, AudioArena *arena, const int8_t *luts,
                      size_t lut_count) {
-    ConvMeta c;
-    if (read_conv_meta(f, &c) != 0) return -1;
-    if (c.act_lut < 0 || (size_t)c.act_lut >= lut_count) return -1;
-    L->cout = c.cout; L->cin = c.cin; L->kh = c.kh; L->kw = c.kw;
-    L->pad_h = c.pad_h; L->pad_w = c.pad_w;
-    L->stride_h = c.sh; L->stride_w = c.sw;
-    L->up = c.up; L->act_lut = c.act_lut;
-    L->sw = c.sw_w; L->s_in = c.s_in; L->s_q = c.s_q; L->s_out = c.s_out;
-    L->mult = c.sw_w * c.s_in / c.s_q;
-    L->lut = luts + (size_t)c.act_lut * 256;
+    ConvMeta meta;
+    int ret = read_conv_meta(f, &meta);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
+    if (meta.act_lut < 0 || (size_t)meta.act_lut >= lut_count) return AUDIO_AINR_ERROR_FORMAT;
+    L->cout = meta.cout; L->cin = meta.cin; L->kh = meta.kh; L->kw = meta.kw;
+    L->pad_h = meta.pad_h; L->pad_w = meta.pad_w;
+    L->stride_h = meta.sh; L->stride_w = meta.sw;
+    L->up = meta.up; L->act_lut = meta.act_lut;
+    L->sw = meta.sw_w; L->s_in = meta.s_in; L->s_q = meta.s_q; L->s_out = meta.s_out;
+    L->mult = meta.sw_w * meta.s_in / meta.s_q;
+    L->lut = luts + (size_t)meta.act_lut * 256;
 
-    size_t nw = (size_t)c.cout * c.cin * c.kh * c.kw;
+    size_t nw = (size_t)meta.cout * meta.cin * meta.kh * meta.kw;
     L->w = (int8_t *)audio_arena_alloc(arena, nw);
-    L->bias = (int32_t *)audio_arena_alloc(arena, (size_t)c.cout * sizeof(int32_t));
-    if (!L->w || !L->bias) return -1;
-    if (rd(f, L->w, nw) || rd(f, L->bias, (size_t)c.cout * sizeof(int32_t))) return -1;
-    return 0;
+    L->bias = (int32_t *)audio_arena_alloc(arena, (size_t)meta.cout * sizeof(int32_t));
+    if (!L->w || !L->bias) return AUDIO_AINR_ERROR_MEM;
+    if (rd(f, L->w, nw) || rd(f, L->bias, (size_t)meta.cout * sizeof(int32_t))) {
+        return AUDIO_AINR_ERROR_IO;
+    }
+    return AUDIO_OK;
 }
 
+/* 读取并分配单层 GRU 权重。
+ * 返回：AUDIO_OK 成功；格式非法返回 AUDIO_AINR_ERROR_FORMAT；读取失败返回 AUDIO_AINR_ERROR_IO；
+ *       内存不足返回 AUDIO_AINR_ERROR_MEM。 */
 static int load_gru(FILE *f, AudioAinrGRU *G, AudioArena *arena, const int8_t *luts,
                     size_t lut_count) {
     int32_t a[4];
     float b[7];
-    if (rd(f, a, sizeof(a)) || rd(f, b, sizeof(b))) return -1;
+    if (rd(f, a, sizeof(a)) || rd(f, b, sizeof(b))) return AUDIO_AINR_ERROR_IO;
     G->cin = a[0];
     G->hidden = a[1];
     int lut_sig = a[2], lut_tanh = a[3];
-    if (G->cin <= 0 || G->hidden <= 0) return -1;
+    if (G->cin <= 0 || G->hidden <= 0) return AUDIO_AINR_ERROR_FORMAT;
     if (lut_sig < 0 || (size_t)lut_sig >= lut_count ||
         lut_tanh < 0 || (size_t)lut_tanh >= lut_count) {
-        return -1;
+        return AUDIO_AINR_ERROR_FORMAT;
     }
     G->sw_zr = b[0]; G->sw_n = b[1]; G->s_g = b[2]; G->s_zr = b[3];
     G->s_gate = b[4]; G->s_npre = b[5]; G->s_n = b[6];
-    if (G->s_zr <= 0.0f || G->s_npre <= 0.0f || G->s_g <= 0.0f) return -1;
+    if (G->s_zr <= 0.0f || G->s_npre <= 0.0f || G->s_g <= 0.0f) return AUDIO_AINR_ERROR_FORMAT;
     G->mult_zr = G->sw_zr * G->s_g / G->s_zr;
     G->mult_n = G->sw_n * G->s_g / G->s_npre;
     G->n_scale = G->s_n / G->s_g;
@@ -381,194 +481,265 @@ static int load_gru(FILE *f, AudioAinrGRU *G, AudioArena *arena, const int8_t *l
     G->bzr = (int32_t *)audio_arena_alloc(arena, (size_t)(2 * G->hidden) * sizeof(int32_t));
     G->wn = (int8_t *)audio_arena_alloc(arena, wnn);
     G->bn = (int32_t *)audio_arena_alloc(arena, (size_t)G->hidden * sizeof(int32_t));
-    if (!G->wzr || !G->bzr || !G->wn || !G->bn) return -1;
+    if (!G->wzr || !G->bzr || !G->wn || !G->bn) return AUDIO_AINR_ERROR_MEM;
     if (rd(f, G->wzr, wzr) ||
         rd(f, G->bzr, (size_t)(2 * G->hidden) * sizeof(int32_t)) ||
         rd(f, G->wn, wnn) ||
         rd(f, G->bn, (size_t)G->hidden * sizeof(int32_t))) {
-        return -1;
+        return AUDIO_AINR_ERROR_IO;
     }
-    return 0;
+    return AUDIO_OK;
 }
 
-int audio_ainr_init(AudioAinrModel *m, const char *path, AudioArena *arena) {
-    if (audio_ainr_init_args_check(m, path, arena) != 0) return -1;
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "cannot open model: %s\n", path);
-        return -1;
-    }
-    AudioAinrHead h;
-    if (read_head(f, &h) != 0) {
-        fprintf(stderr, "bad model header\n");
-        fclose(f);
-        return -1;
-    }
-    memset(m, 0, sizeof(*m));
-    m->n_conv = h.n_conv;
-    m->n_gru = h.n_gru;
-    m->groups = h.groups;
-    m->hidden = h.hidden;
-    m->bands = h.bands;
-    m->df_order = h.df_order;
-    m->df_bins = h.df_bins;
-    m->n_fft = h.n_fft;
-    m->hop = h.hop;
-    m->n_freq = h.n_freq;
-    m->norm_mean = h.norm_mean;
-    m->norm_std = h.norm_std;
-    m->in_scale = h.in_scale;
-    m->mask_scale = h.mask_scale;
-    m->df_scale = h.df_scale;
-    m->erb_eps = h.erb_eps;
-    m->n_lut = h.n_lut;
+/* 把参数包头部字段复制到模型。
+ * 参数：model_module 目标模型；head 参数包头部。
+ * 返回：无。 */
+static void ainr_apply_head(AudioAinrModel *model, const AudioAinrHead *head) {
+    model->n_conv = head->n_conv;
+    model->n_gru = head->n_gru;
+    model->groups = head->groups;
+    model->hidden = head->hidden;
+    model->bands = head->bands;
+    model->df_order = head->df_order;
+    model->df_bins = head->df_bins;
+    model->n_fft = head->n_fft;
+    model->hop = head->hop;
+    model->n_freq = head->n_freq;
+    model->norm_mean = head->norm_mean;
+    model->norm_std = head->norm_std;
+    model->in_scale = head->in_scale;
+    model->mask_scale = head->mask_scale;
+    model->df_scale = head->df_scale;
+    model->erb_eps = head->erb_eps;
+    model->n_lut = head->n_lut;
+}
 
-    /* 分配顺序必须与 scan_measure 完全一致 */
-    m->conv = (AudioAinrConv *)audio_arena_alloc(
-        arena, (size_t)h.n_conv * sizeof(AudioAinrConv));
-    m->gru = (AudioAinrGRU *)audio_arena_alloc(
-        arena, (size_t)h.n_gru * sizeof(AudioAinrGRU));
-    size_t nm = (size_t)h.bands * h.n_freq;
-    m->erb_M = (float *)audio_arena_alloc(arena, nm * sizeof(float));
-    m->erb_col = (float *)audio_arena_alloc(arena, (size_t)h.n_freq * sizeof(float));
-    m->luts = (int8_t *)audio_arena_alloc(arena, (size_t)h.n_lut * 256);
-    if (!m->conv || !m->gru || !m->erb_M || !m->erb_col || !m->luts) {
-        fclose(f);
-        return -1;
+/* 分配参数容器（conv/gru 结构数组、ERB 矩阵、列和、LUT）。
+ * 参数：model_module 目标模型；head 头部；arena 内存池。
+ * 返回：AUDIO_OK 成功；内存不足返回 AUDIO_AINR_ERROR_MEM。 */
+static int ainr_alloc_tables(AudioAinrModel *model, const AudioAinrHead *head,
+                             AudioArena *arena) {
+    model->conv = (AudioAinrConv *)audio_arena_alloc(
+        arena, (size_t)head->n_conv * sizeof(AudioAinrConv));
+    model->gru = (AudioAinrGRU *)audio_arena_alloc(
+        arena, (size_t)head->n_gru * sizeof(AudioAinrGRU));
+    model->erb_M = (float *)audio_arena_alloc(
+        arena, (size_t)head->bands * head->n_freq * sizeof(float));
+    model->erb_col = (float *)audio_arena_alloc(arena, (size_t)head->n_freq * sizeof(float));
+    model->luts = (int8_t *)audio_arena_alloc(arena, (size_t)head->n_lut * 256);
+    if (!model->conv || !model->gru || !model->erb_M || !model->erb_col || !model->luts) {
+        return AUDIO_AINR_ERROR_MEM;
     }
-    memset(m->conv, 0, (size_t)h.n_conv * sizeof(AudioAinrConv));
-    memset(m->gru, 0, (size_t)h.n_gru * sizeof(AudioAinrGRU));
+    memset(model->conv, 0, (size_t)head->n_conv * sizeof(AudioAinrConv));
+    memset(model->gru, 0, (size_t)head->n_gru * sizeof(AudioAinrGRU));
+    return AUDIO_OK;
+}
 
-    if (rd(f, m->erb_M, nm * sizeof(float)) ||
-        rd(f, m->erb_col, (size_t)h.n_freq * sizeof(float))) {
-        fclose(f);
-        return -1;
+/* 读取 ERB 矩阵、列和与全部 LUT。
+ * 参数：f 参数包文件；model_module 目标模型；head 头部。
+ * 返回：AUDIO_OK 成功；读取失败返回 AUDIO_AINR_ERROR_IO。 */
+static int ainr_read_tables(FILE *f, AudioAinrModel *model, const AudioAinrHead *head) {
+    const size_t nm = (size_t)head->bands * head->n_freq;
+    if (rd(f, model->erb_M, nm * sizeof(float)) ||
+        rd(f, model->erb_col, (size_t)head->n_freq * sizeof(float))) {
+        return AUDIO_AINR_ERROR_IO;
     }
-    for (int i = 0; i < h.n_lut; ++i) {
+    for (int i = 0; i < head->n_lut; ++i) {
         int32_t act;
         float sc[2];
         if (rd(f, &act, 4) || rd(f, sc, sizeof(sc)) ||
-            rd(f, m->luts + (size_t)i * 256, 256)) {
-            fclose(f);
-            return -1;
+            rd(f, model->luts + (size_t)i * 256, 256)) {
+            return AUDIO_AINR_ERROR_IO;
         }
     }
+    return AUDIO_OK;
+}
 
-    AudioDfnDims *d = &m->dims;
-    memset(d, 0, sizeof(*d));
-    d->bands = h.bands;
-    d->n_freq = h.n_freq;
-    d->groups = h.groups;
-    d->hidden = h.hidden;
-    d->n_layers = h.n_gru / h.groups;
-    d->df_cout = 2 * h.df_order * h.df_bins;
+/* 初始化维度表的基础字段。
+ * 参数：model_module 目标模型；head 头部。
+ * 返回：无。 */
+static void ainr_set_dims(AudioAinrModel *model, const AudioAinrHead *head) {
+    AudioDfnDims *dims = &model->dims;
+    memset(dims, 0, sizeof(*dims));
+    dims->bands = head->bands;
+    dims->n_freq = head->n_freq;
+    dims->groups = head->groups;
+    dims->hidden = head->hidden;
+    dims->n_layers = head->n_gru / head->groups;
+    dims->df_cout = 2 * head->df_order * head->df_bins;
+}
 
-    for (int i = 0; i < h.n_conv; ++i) {
-        if (load_conv(f, &m->conv[i], arena, m->luts, (size_t)h.n_lut) != 0) {
-            fclose(f);
-            return -1;
+/* 读取 7 层卷积权重，并按实际层形状推导维度。
+ * 参数：f 参数包文件；model_module 目标模型；head 头部；arena 内存池。
+ * 返回：AUDIO_OK 成功；格式非法返回 AUDIO_AINR_ERROR_FORMAT；读取失败返回 AUDIO_AINR_ERROR_IO；
+ *       内存不足返回 AUDIO_AINR_ERROR_MEM。 */
+static int ainr_load_convs(FILE *f, AudioAinrModel *model, const AudioAinrHead *head,
+                           AudioArena *arena) {
+    AudioDfnDims *dims = &model->dims;
+    for (int i = 0; i < head->n_conv; ++i) {
+        int ret = load_conv(f, &model->conv[i], arena, model->luts, (size_t)head->n_lut);
+        if (ret != AUDIO_OK) {
+            return ret;
         }
-        int inH;
-        if (i == 0) inH = h.bands;
-        else if (i < 3) inH = d->enc_f[i - 1];
-        else if (i == 3) inH = d->enc_f[2];
-        else if (i < 6) inH = d->dec_f[i - 4];
-        else inH = d->dec_f[2];
-        int hin = m->conv[i].up ? inH * 2 : inH;
-        int outH = out_dim(hin, m->conv[i].kh, m->conv[i].pad_h, m->conv[i].stride_h);
-        if (outH <= 0) {
-            fclose(f);
-            return -1;
+        int in_height;
+        if (i == 0) in_height = head->bands;
+        else if (i < 3) in_height = dims->enc_f[i - 1];
+        else if (i == 3) in_height = dims->enc_f[2];
+        else if (i < 6) in_height = dims->dec_f[i - 4];
+        else in_height = dims->dec_f[2];
+        const int up_height = model->conv[i].up ? in_height * 2 : in_height;
+        const int out_height =
+            out_dim(up_height, model->conv[i].kh, model->conv[i].pad_h,
+                    model->conv[i].stride_h);
+        if (out_height <= 0) return AUDIO_AINR_ERROR_FORMAT;
+        if (i < 3) {
+            dims->enc_ch[i] = model->conv[i].cout;
+            dims->enc_f[i] = out_height;
+        } else if (i < 6) {
+            dims->dec_ch[i - 3] = model->conv[i].cout;
+            dims->dec_f[i - 3] = out_height;
+        } else {
+            dims->mask_f = out_height;
         }
-        if (i < 3) { d->enc_ch[i] = m->conv[i].cout; d->enc_f[i] = outH; }
-        else if (i < 6) { d->dec_ch[i - 3] = m->conv[i].cout; d->dec_f[i - 3] = outH; }
-        else d->mask_f = outH;
     }
-    int cpg = d->enc_ch[2] / h.groups;
-    if (cpg <= 0 || d->enc_f[2] <= 0) {
-        fclose(f);
-        return -1;
-    }
-    d->cmax = cpg * d->enc_f[2];
-    if (d->hidden > d->cmax) d->cmax = d->hidden;
+    return AUDIO_OK;
+}
+
+/* 校验 GRU 通道布局，并读取全部 GRU 层。
+ * 参数：f 参数包文件；model_module 目标模型；head 头部；arena 内存池。
+ * 返回：AUDIO_OK 成功；布局非法返回 AUDIO_AINR_ERROR_FORMAT；读取失败返回 AUDIO_AINR_ERROR_IO；
+ *       内存不足返回 AUDIO_AINR_ERROR_MEM。 */
+static int ainr_load_grus(FILE *f, AudioAinrModel *model, const AudioAinrHead *head,
+                          AudioArena *arena) {
+    AudioDfnDims *dims = &model->dims;
+    const int cpg = dims->enc_ch[2] / head->groups;
+    if (cpg <= 0 || dims->enc_f[2] <= 0) return AUDIO_AINR_ERROR_FORMAT;
+    dims->cmax = cpg * dims->enc_f[2];
+    if (dims->hidden > dims->cmax) dims->cmax = dims->hidden;
     /* GRU 输出按 [groups*hidden] 存储，解码器首层按 [cpg][enc_f] 解释，二者必须一致。 */
-    if (d->groups * d->hidden != cpg * d->enc_f[2] || m->conv[3].cin != cpg) {
+    if (dims->groups * dims->hidden != cpg * dims->enc_f[2] || model->conv[3].cin != cpg) {
+        return AUDIO_AINR_ERROR_FORMAT;
+    }
+    for (int i = 0; i < head->n_gru; ++i) {
+        int ret = load_gru(f, &model->gru[i], arena, model->luts, (size_t)head->n_lut);
+        if (ret != AUDIO_OK) {
+            return ret;
+        }
+        if (model->gru[i].cin != (i < head->groups ? cpg * dims->enc_f[2] : head->hidden)) {
+            return AUDIO_AINR_ERROR_FORMAT;
+        }
+        if (i == 0) model->s_g = model->gru[i].s_g;
+    }
+    return AUDIO_OK;
+}
+
+/* 读取 DF 系数头（权重 + 偏置）。
+ * 参数：f 参数包文件；model_module 目标模型；head 头部；arena 内存池。
+ * 返回：AUDIO_OK 成功；格式非法返回 AUDIO_AINR_ERROR_FORMAT；读取失败返回 AUDIO_AINR_ERROR_IO；
+ *       内存不足返回 AUDIO_AINR_ERROR_MEM。 */
+static int ainr_load_df(FILE *f, AudioAinrModel *model, const AudioAinrHead *head,
+                        AudioArena *arena) {
+    int32_t meta[2];
+    float params[3];
+    if (rd(f, meta, sizeof(meta)) || rd(f, params, sizeof(params))) return AUDIO_AINR_ERROR_IO;
+    if (meta[0] != model->dims.df_cout || meta[1] != head->groups * head->hidden) {
+        return AUDIO_AINR_ERROR_FORMAT;
+    }
+    model->df.cout = meta[0];
+    model->df.cin = meta[1];
+    model->df.sw = params[0];
+    model->df.s_in = params[1];
+    model->df.s_out = params[2];
+    if (model->df.s_out <= 0.0f) return AUDIO_AINR_ERROR_FORMAT;
+    model->df.mult = model->df.sw * model->df.s_in / model->df.s_out;
+    const size_t weight_bytes = (size_t)meta[0] * meta[1];
+    model->df.w = (int8_t *)audio_arena_alloc(arena, weight_bytes);
+    model->df.bias = (int32_t *)audio_arena_alloc(arena, (size_t)meta[0] * sizeof(int32_t));
+    if (!model->df.w || !model->df.bias) return AUDIO_AINR_ERROR_MEM;
+    if (rd(f, model->df.w, weight_bytes) ||
+        rd(f, model->df.bias, (size_t)meta[0] * sizeof(int32_t))) {
+        return AUDIO_AINR_ERROR_IO;
+    }
+    return AUDIO_OK;
+}
+
+/* 分配 GRU 隐状态与 g 历史环。
+ * 参数：model_module 目标模型；arena 内存池。
+ * 返回：AUDIO_OK 成功；内存不足返回 AUDIO_AINR_ERROR_MEM。 */
+static int ainr_alloc_stream(AudioAinrModel *model, AudioArena *arena) {
+    const AudioDfnDims *dims = &model->dims;
+    const size_t state_bytes = (size_t)dims->n_layers * dims->groups * dims->hidden;
+    const size_t hist_bytes = (size_t)AUDIO_STREAM_HIST * dims->groups * dims->hidden;
+    model->hstate = (int8_t *)audio_arena_alloc(arena, state_bytes);
+    model->ghist = (int8_t *)audio_arena_alloc(arena, hist_bytes);
+    return (model->hstate && model->ghist) ? AUDIO_OK : AUDIO_AINR_ERROR_MEM;
+}
+
+int audio_ainr_init(AudioAinrModel *model_module, const char *path, AudioArena *arena) {
+    int ret = audio_ainr_init_args_check(model_module, path, arena);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "cannot open model: %s\n", path);
+        return AUDIO_AINR_ERROR_IO;
+    }
+    AudioAinrHead head;
+    ret = read_head(f, &head);
+    if (ret != AUDIO_OK) {
+        fprintf(stderr, "bad model header\n");
         fclose(f);
-        return -1;
+        return ret;
     }
-
-    for (int i = 0; i < h.n_gru; ++i) {
-        if (load_gru(f, &m->gru[i], arena, m->luts, (size_t)h.n_lut) != 0) {
-            fclose(f);
-            return -1;
-        }
-        if (m->gru[i].cin != (i < h.groups ? cpg * d->enc_f[2] : h.hidden)) {
-            fclose(f);
-            return -1;
-        }
-        if (i == 0) m->s_g = m->gru[i].s_g;
+    memset(model_module, 0, sizeof(*model_module));
+    ainr_apply_head(model_module, &head);
+    ret = ainr_alloc_tables(model_module, &head, arena);
+    if (ret == AUDIO_OK) {
+        ret = ainr_read_tables(f, model_module, &head);
     }
-
-    {
-        int32_t a[2];
-        float b[3];
-        if (rd(f, a, sizeof(a)) || rd(f, b, sizeof(b))) {
-            fclose(f);
-            return -1;
-        }
-        if (a[0] != d->df_cout || a[1] != h.groups * h.hidden) {
-            fclose(f);
-            return -1;
-        }
-        m->df.cout = a[0];
-        m->df.cin = a[1];
-        m->df.sw = b[0];
-        m->df.s_in = b[1];
-        m->df.s_out = b[2];
-        if (m->df.s_out <= 0.0f) {
-            fclose(f);
-            return -1;
-        }
-        m->df.mult = m->df.sw * m->df.s_in / m->df.s_out;
-        size_t nw = (size_t)a[0] * a[1];
-        m->df.w = (int8_t *)audio_arena_alloc(arena, nw);
-        m->df.bias = (int32_t *)audio_arena_alloc(arena, (size_t)a[0] * sizeof(int32_t));
-        if (!m->df.w || !m->df.bias ||
-            rd(f, m->df.w, nw) || rd(f, m->df.bias, (size_t)a[0] * sizeof(int32_t))) {
-            fclose(f);
-            return -1;
-        }
+    if (ret == AUDIO_OK) {
+        ainr_set_dims(model_module, &head);
+        ret = ainr_load_convs(f, model_module, &head, arena);
     }
-
-    /* 流式状态：GRU 隐状态与 g 历史环 */
-    m->hstate = (int8_t *)audio_arena_alloc(
-        arena, (size_t)d->n_layers * d->groups * d->hidden);
-    m->ghist = (int8_t *)audio_arena_alloc(
-        arena, (size_t)AUDIO_STREAM_HIST * d->groups * d->hidden);
-    if (!m->hstate || !m->ghist) {
-        fclose(f);
-        return -1;
+    if (ret == AUDIO_OK) {
+        ret = ainr_load_grus(f, model_module, &head, arena);
     }
-
+    if (ret == AUDIO_OK) {
+        ret = ainr_load_df(f, model_module, &head, arena);
+    }
+    if (ret == AUDIO_OK) {
+        ret = ainr_alloc_stream(model_module, arena);
+    }
     fclose(f);
-    audio_ainr_reset(m);
-    return 0;
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
+    audio_ainr_reset(model_module);
+    return AUDIO_OK;
 }
 
-void audio_ainr_reset(AudioAinrModel *m) {
-    if (!m) return;
-    m->gru_next = 0;
-    if (m->hstate) {
-        memset(m->hstate, 0, (size_t)m->dims.n_layers * m->groups * m->hidden);
+void audio_ainr_reset(AudioAinrModel *model_module) {
+    if (!model_module) return;
+    model_module->gru_next = 0;
+    model_module->next_block = 0;
+    if (model_module->hstate) {
+        const size_t state_bytes = (size_t)model_module->dims.n_layers *
+                                   model_module->groups * model_module->hidden;
+        memset(model_module->hstate, 0, state_bytes);
     }
-    if (m->ghist) {
-        memset(m->ghist, 0, (size_t)AUDIO_STREAM_HIST * m->groups * m->hidden);
+    if (model_module->ghist) {
+        const size_t hist_bytes = (size_t)AUDIO_STREAM_HIST *
+                                  model_module->groups * model_module->hidden;
+        memset(model_module->ghist, 0, hist_bytes);
     }
+    model_module->vad_noise_db = -200.0f;
+    model_module->vad_hang = 0;
 }
 
-void audio_ainr_deinit(AudioAinrModel *m) {
-    if (!m) return;
-    memset(m, 0, sizeof(*m));
+void audio_ainr_deinit(AudioAinrModel *model_module) {
+    if (!model_module) return;
+    memset(model_module, 0, sizeof(*model_module));
 }
 
 /* ---------------- 流式前向（单块） ---------------- */
@@ -586,166 +757,370 @@ static void zero_oob_cols(int8_t *buf, int chan, int width, long long frame0, lo
     }
 }
 
-int audio_ainr_step(AudioAinrModel *m, AudioCommon *c, float *scratch, long long s) {
-    if (audio_ainr_step_args_check(m, c, scratch) != 0) return -1;
-    const int F = m->n_freq, B = m->bands, G = m->groups, Hd = m->hidden;
-    const int nl = m->dims.n_layers;
-    const int cpg = m->dims.enc_ch[2] / G;
-    const int encF = m->dims.enc_f[2];
-    const int N = c->block_frames;
-    const int EW = c->enc_width, DW = c->dec_width;
-    const int GH = G * Hd;
-    const long long T = c->frames_produced;
-    if (s < 0) return -1;
-    const int n_out = (T - s) < (long long)N ? (int)(T - s) : N;
-    if (n_out <= 0) return 0;
+/* 单块前向的共享上下文：避免每个小步骤重复传参。 */
+typedef struct {
+    AudioAinrModel *model;
+    AudioCommon *common;
+    AudioDfnScratch *scratch;
+    long long start;   /* 块起始绝对帧号 s */
+    long long total;   /* 总帧数 T */
+    int n_out;         /* 本块有效输出帧数 */
+    int block;         /* 每块帧数 N */
+    int enc_width;     /* 编码器宽度 EW */
+    int dec_width;     /* 解码器宽度 DW */
+    int n_freq;        /* 频点数 F */
+    int bands;         /* ERB 带数 B */
+    int groups;        /* GRU 组数 G */
+    int hidden;        /* hidden 维度 */
+    int layers;        /* 每层组数 nl */
+    int cpg;           /* 每组通道数 */
+    int enc_f;         /* 编码器末层频率 */
+    int gru_ch;        /* groups*hidden */
+} AinrStepCtx;
 
-    AudioDfnScratch sc;
-    scratch_layout(&m->dims, N, (uint8_t *)scratch, &sc);
+/* VAD：帧能量跟踪自适应噪声底，超底 6 dB 判语音并挂起 12 帧。
+ * 参数：ctx 块上下文；frame 绝对帧号；power 该帧能量。
+ * 返回：无（结果写入 common->vad / vad_frame）。 */
+static void ainr_update_vad(AinrStepCtx *ctx, long long frame, float power) {
+    AudioAinrModel *model = ctx->model;
+    const float db = 10.0f * log10f(power + 1e-12f);
+    if (model->vad_noise_db < -150.0f) {
+        model->vad_noise_db = db;
+    } else if (db < model->vad_noise_db) {
+        model->vad_noise_db += 0.5f * (db - model->vad_noise_db);
+    } else {
+        model->vad_noise_db += 0.02f * (db - model->vad_noise_db);
+    }
+    int speech = db > model->vad_noise_db + 6.0f;
+    if (speech) {
+        model->vad_hang = 12;
+    } else if (model->vad_hang > 0) {
+        model->vad_hang--;
+        speech = 1;
+    }
+    ctx->common->vad = speech;
+    if (frame >= ctx->start && frame < ctx->start + ctx->n_out) {
+        const int k = (int)(frame - ctx->start);
+        ctx->common->vad_frame[k] = (unsigned char)speech;
+        ctx->common->frame_pw[k] = power;
+    }
+}
 
-    /* 1) ERB 特征：帧 s-6 .. s+N+5，越界帧置 0（等价卷积零填充） */
+/* 1) ERB 特征：帧 s-6 .. s+N+5，越界帧置 0（等价卷积零填充）。
+ * 参数：ctx 块上下文（读谱环、写 f0 与 VAD）。
+ * 返回：无。 */
+static void ainr_erb_features(AinrStepCtx *ctx) {
+    AudioAinrModel *model = ctx->model;
+    AudioCommon *common = ctx->common;
+    const int F = ctx->n_freq, B = ctx->bands, EW = ctx->enc_width;
     for (int j = 0; j < EW; ++j) {
-        const long long fr = s - AUDIO_STREAM_HALO + j;
-        if (fr < 0 || fr >= T) {
-            for (int e = 0; e < B; ++e) sc.f0[(size_t)e * EW + j] = 0;
+        const long long frame = ctx->start - AUDIO_STREAM_HALO + j;
+        if (frame < 0 || frame >= ctx->total) {
+            for (int e = 0; e < B; ++e) ctx->scratch->f0[(size_t)e * EW + j] = 0;
             continue;
         }
-        const int slot = (int)(fr % EW);
-        const float *re = c->spec_re + (size_t)slot * F;
-        const float *im = c->spec_im + (size_t)slot * F;
+        const int slot = (int)(frame % EW);
+        const float *re = common->spec_re + (size_t)slot * F;
+        const float *im = common->spec_im + (size_t)slot * F;
+        float power = 0.0f;
+        for (int f = 0; f < F; ++f) power += re[f] * re[f] + im[f] * im[f];
+        ainr_update_vad(ctx, frame, power);
         for (int e = 0; e < B; ++e) {
-            const float *Me = m->erb_M + (size_t)e * F;
+            const float *erb_row = model->erb_M + (size_t)e * F;
             float acc = 0.0f;
             for (int f = 0; f < F; ++f) {
                 const float xr = re[f], xi = im[f];
-                acc += Me[f] * sqrtf(xr * xr + xi * xi);
+                acc += erb_row[f] * sqrtf(xr * xr + xi * xi);
             }
-            const float feat = (logf(acc + m->erb_eps) - m->norm_mean) / m->norm_std;
-            sc.f0[(size_t)e * EW + j] = (int8_t)clamp_q((int)lrintf(feat / m->in_scale));
+            const float feat =
+                (logf(acc + model->erb_eps) - model->norm_mean) / model->norm_std;
+            ctx->scratch->f0[(size_t)e * EW + j] =
+                (int8_t)clamp_q((int)lrintf(feat / model->in_scale));
         }
     }
+}
 
-    /* 2) 编码器：在 EW 帧上计算，取中间有效段。每层后清零越界列，等价逐层零填充。 */
-    audio_ainr_conv2d_i8(sc.f0, B, EW, &m->conv[0], sc.f1);
-    zero_oob_cols(sc.f1, m->dims.enc_ch[0] * m->dims.enc_f[0], EW, s - AUDIO_STREAM_HALO, T);
-    audio_ainr_conv2d_i8(sc.f1, m->dims.enc_f[0], EW, &m->conv[1], sc.f2);
-    zero_oob_cols(sc.f2, m->dims.enc_ch[1] * m->dims.enc_f[1], EW, s - AUDIO_STREAM_HALO, T);
-    audio_ainr_conv2d_i8(sc.f2, m->dims.enc_f[1], EW, &m->conv[2], sc.f3);
+/* 2) 编码器：每层后清零越界列，等价逐层零填充；末层 requant 到 s_g。
+ * 参数：ctx 块上下文。
+ * 返回：无。 */
+static void ainr_encode(AinrStepCtx *ctx) {
+    AudioAinrModel *model = ctx->model;
+    AudioDfnScratch *sc = ctx->scratch;
+    const AudioDfnDims *dims = &model->dims;
+    const long long frame0 = ctx->start - AUDIO_STREAM_HALO;
+    audio_ainr_conv2d_i8(sc->f0, ctx->bands, ctx->enc_width, &model->conv[0], sc->f1);
+    zero_oob_cols(sc->f1, dims->enc_ch[0] * dims->enc_f[0], ctx->enc_width, frame0, ctx->total);
+    audio_ainr_conv2d_i8(sc->f1, dims->enc_f[0], ctx->enc_width, &model->conv[1], sc->f2);
+    zero_oob_cols(sc->f2, dims->enc_ch[1] * dims->enc_f[1], ctx->enc_width, frame0, ctx->total);
+    audio_ainr_conv2d_i8(sc->f2, dims->enc_f[1], ctx->enc_width, &model->conv[2], sc->f3);
+    const size_t count = (size_t)dims->enc_ch[2] * ctx->enc_f * ctx->enc_width;
+    const float ratio = model->conv[2].s_out / model->s_g;
+    for (size_t i = 0; i < count; ++i) {
+        sc->f3[i] = (int8_t)clamp_q((int)lrintf((float)sc->f3[i] * ratio));
+    }
+}
 
-    /* 编码器输出 requant 到 GRU 共享 scale s_g */
-    {
-        const size_t n3 = (size_t)m->dims.enc_ch[2] * encF * EW;
-        const float rq = m->conv[2].s_out / m->s_g;
-        for (size_t i = 0; i < n3; ++i) {
-            sc.f3[i] = (int8_t)clamp_q((int)lrintf((float)sc.f3[i] * rq));
+/* 3) 单帧 GRU：编码器特征 -> 各组各层递推 -> 写入 dec0 与 g 历史。
+ * 参数：ctx 块上下文；frame 绝对帧号（仅处理真实帧）。
+ * 返回：无。 */
+static void ainr_gru_one_frame(AinrStepCtx *ctx, long long frame) {
+    AudioAinrModel *model = ctx->model;
+    AudioDfnScratch *sc = ctx->scratch;
+    const int G = ctx->groups, Hd = ctx->hidden, nl = ctx->layers;
+    const int cpg = ctx->cpg, encF = ctx->enc_f, EW = ctx->enc_width;
+    const int j = (int)(frame - (ctx->start - AUDIO_STREAM_HALO));
+    for (int g = 0; g < G; ++g) {
+        int8_t *xg = sc->xin + (size_t)g * model->dims.cmax;
+        for (int cl = 0; cl < cpg; ++cl) {
+            const int ch = g * cpg + cl;
+            for (int q = 0; q < encF; ++q) {
+                xg[cl * encF + q] = sc->f3[((size_t)ch * encF + q) * EW + j];
+            }
         }
     }
-
-    /* 3) 组解码输入缓冲：先填历史段 [s-3, gru_next)。dec0 为通道优先 [GH][DW]。 */
-    memset(sc.dec0, 0, (size_t)GH * DW);
-    for (long long fr = s - 3; fr < m->gru_next; ++fr) {
-        const int i = (int)(fr - (s - 3));
-        if (i < 0 || i >= DW) continue;
-        if (fr < 0 || fr >= T) continue;
-        const int8_t *src = m->ghist + (size_t)(fr % AUDIO_STREAM_HIST) * GH;
-        for (int ch = 0; ch < GH; ++ch) sc.dec0[(size_t)ch * DW + i] = src[ch];
-    }
-
-    /* 4) 逐帧 GRU：处理 [gru_next, s+N+2]，每帧只算一次 */
-    for (long long fr = m->gru_next; fr <= s + N + 2 && fr < T; ++fr) {
-        const int j = (int)(fr - (s - AUDIO_STREAM_HALO));
+    for (int l = 0; l < nl; ++l) {
         for (int g = 0; g < G; ++g) {
-            int8_t *xg = sc.xin + (size_t)g * m->dims.cmax;
-            for (int cl = 0; cl < cpg; ++cl) {
-                const int ch = g * cpg + cl;
-                for (int q = 0; q < encF; ++q) {
-                    xg[cl * encF + q] = sc.f3[((size_t)ch * encF + q) * EW + j];
-                }
-            }
-        }
-        for (int l = 0; l < nl; ++l) {
-            for (int g = 0; g < G; ++g) {
-                const int8_t *lin = (l == 0)
-                    ? (sc.xin + (size_t)g * m->dims.cmax)
-                    : (m->hstate + ((size_t)(l - 1) * G + g) * Hd);
-                int8_t *hh = m->hstate + ((size_t)l * G + g) * Hd;
-                audio_ainr_gru_cell(lin, hh, &m->gru[l * G + g],
-                                    sc.zbuf, sc.rbuf, sc.rhbuf, sc.nbuf, sc.cat);
-            }
-        }
-        const int i = (int)(fr - (s - 3));
-        for (int g = 0; g < G; ++g) {
-            const int8_t *hh = m->hstate + ((size_t)(nl - 1) * G + g) * Hd;
-            if (i >= 0 && i < DW) {
-                for (int j = 0; j < Hd; ++j) {
-                    sc.dec0[(size_t)(g * Hd + j) * DW + i] = hh[j];
-                }
-            }
-            memcpy(m->ghist + (size_t)(fr % AUDIO_STREAM_HIST) * GH + (size_t)g * Hd,
-                   hh, (size_t)Hd);
+            const int8_t *lin = (l == 0)
+                ? (sc->xin + (size_t)g * model->dims.cmax)
+                : (model->hstate + ((size_t)(l - 1) * G + g) * Hd);
+            int8_t *state = model->hstate + ((size_t)l * G + g) * Hd;
+            audio_ainr_gru_cell(lin, state, &model->gru[l * G + g], sc->zbuf, sc->rbuf,
+                                sc->rhbuf, sc->nbuf, sc->cat);
         }
     }
-    m->gru_next = s + N + 3;
-
-    /* 5) 解码器。dec0 越界帧已置 0，中间两层同样清零越界列。 */
-    audio_ainr_conv2d_i8(sc.dec0, encF, DW, &m->conv[3], sc.dec1);
-    zero_oob_cols(sc.dec1, m->dims.dec_ch[0] * m->dims.dec_f[0], DW, s - 3, T);
-    audio_ainr_conv2d_i8(sc.dec1, m->dims.dec_f[0], DW, &m->conv[4], sc.dec2);
-    zero_oob_cols(sc.dec2, m->dims.dec_ch[1] * m->dims.dec_f[1], DW, s - 3, T);
-    audio_ainr_conv2d_i8(sc.dec2, m->dims.dec_f[1], DW, &m->conv[5], sc.dec3);
-    audio_ainr_conv2d_i8(sc.dec3, m->dims.dec_f[2], DW, &m->conv[6], sc.mask);
-
-    /* 6) 逐输出帧：ERB mask 上采样 -> DF 系数 -> 深度滤波 / 高频实 mask */
-    const int NDF = m->df_order, Bn = m->df_bins;
-    for (int k = 0; k < n_out; ++k) {
-        const long long t = s + k;
-        const int i = k + 3; /* 解码器缓冲索引：帧 t 对应 s-3+i */
-
-        for (int f = 0; f < F; ++f) {
-            float sum = 0.0f;
-            for (int e = 0; e < B; ++e) {
-                const float mv = (float)sc.mask[(size_t)e * DW + i] * m->mask_scale;
-                sum += m->erb_M[(size_t)e * F + f] * mv;
+    const int i = (int)(frame - (ctx->start - 3));
+    for (int g = 0; g < G; ++g) {
+        const int8_t *state = model->hstate + ((size_t)(nl - 1) * G + g) * Hd;
+        if (i >= 0 && i < ctx->dec_width) {
+            for (int jj = 0; jj < Hd; ++jj) {
+                sc->dec0[(size_t)(g * Hd + jj) * ctx->dec_width + i] = state[jj];
             }
-            float col = m->erb_col[f];
-            if (col < 1e-8f) col = 1e-8f;
-            sc.mask_lin[f] = sum / col;
         }
-
-        for (int kk = 0; kk < m->df.cin; ++kk) sc.dfx[kk] = sc.dec0[(size_t)kk * DW + i];
-        audio_ainr_linear_i8(sc.dfx, &m->df, sc.dfy);
-
-        float *ore = c->out_re + (size_t)k * F;
-        float *oim = c->out_im + (size_t)k * F;
-        const int slot_t = (int)(t % EW);
-        for (int b = 0; b < F; ++b) {
-            float yr, yi;
-            if (b < Bn) {
-                float cr = 0.0f, ci = 0.0f;
-                for (int q = 0; q < NDF; ++q) {
-                    const long long ti = t - q;
-                    if (ti < 0) continue;
-                    const size_t base = ((size_t)q * Bn + b) * 2;
-                    const float wr = (float)sc.dfy[base] * m->df_scale;
-                    const float wi = (float)sc.dfy[base + 1] * m->df_scale;
-                    const int sl = (int)(ti % EW);
-                    const float xr = c->spec_re[(size_t)sl * F + b];
-                    const float xi = c->spec_im[(size_t)sl * F + b];
-                    cr += wr * xr - wi * xi;
-                    ci += wr * xi + wi * xr;
-                }
-                yr = cr;
-                yi = ci;
-            } else {
-                const float ml = sc.mask_lin[b];
-                yr = ml * c->spec_re[(size_t)slot_t * F + b];
-                yi = ml * c->spec_im[(size_t)slot_t * F + b];
-            }
-            ore[b] = yr;
-            oim[b] = yi;
-        }
-        oim[0] = 0.0f;
-        oim[F - 1] = 0.0f;
+        memcpy(model->ghist + (size_t)(frame % AUDIO_STREAM_HIST) * ctx->gru_ch +
+                   (size_t)g * Hd,
+               state, (size_t)Hd);
     }
-    return 0;
+}
+
+/* 4) 组解码输入缓冲：先填历史段 [s-3, gru_next)，再逐帧跑 GRU。
+ * 参数：ctx 块上下文。
+ * 返回：无（更新 model->gru_next）。 */
+static void ainr_gru_forward(AinrStepCtx *ctx) {
+    AudioAinrModel *model = ctx->model;
+    AudioDfnScratch *sc = ctx->scratch;
+    const int gh = ctx->gru_ch, dw = ctx->dec_width;
+    memset(sc->dec0, 0, (size_t)gh * dw);
+    for (long long frame = ctx->start - 3; frame < model->gru_next; ++frame) {
+        const int i = (int)(frame - (ctx->start - 3));
+        if (i < 0 || i >= dw) continue;
+        if (frame < 0 || frame >= ctx->total) continue;
+        const int8_t *src = model->ghist + (size_t)(frame % AUDIO_STREAM_HIST) * gh;
+        for (int ch = 0; ch < gh; ++ch) sc->dec0[(size_t)ch * dw + i] = src[ch];
+    }
+    for (long long frame = model->gru_next;
+         frame <= ctx->start + ctx->block + 2 && frame < ctx->total; ++frame) {
+        ainr_gru_one_frame(ctx, frame);
+    }
+    model->gru_next = ctx->start + ctx->block + 3;
+}
+
+/* 5) 解码器：三层卷积，中间层同样清零越界列，末层出 mask。
+ * 参数：ctx 块上下文。
+ * 返回：无。 */
+static void ainr_decode(AinrStepCtx *ctx) {
+    AudioAinrModel *model = ctx->model;
+    AudioDfnScratch *sc = ctx->scratch;
+    const AudioDfnDims *dims = &model->dims;
+    const long long frame0 = ctx->start - 3;
+    audio_ainr_conv2d_i8(sc->dec0, ctx->enc_f, ctx->dec_width, &model->conv[3], sc->dec1);
+    zero_oob_cols(sc->dec1, dims->dec_ch[0] * dims->dec_f[0], ctx->dec_width, frame0,
+                  ctx->total);
+    audio_ainr_conv2d_i8(sc->dec1, dims->dec_f[0], ctx->dec_width, &model->conv[4], sc->dec2);
+    zero_oob_cols(sc->dec2, dims->dec_ch[1] * dims->dec_f[1], ctx->dec_width, frame0,
+                  ctx->total);
+    audio_ainr_conv2d_i8(sc->dec2, dims->dec_f[1], ctx->dec_width, &model->conv[5], sc->dec3);
+    audio_ainr_conv2d_i8(sc->dec3, dims->dec_f[2], ctx->dec_width, &model->conv[6], sc->mask);
+}
+
+/* ERB mask 上采样到线性频点。
+ * 参数：ctx 块上下文；i 解码缓冲列索引。
+ * 返回：无（写入 scratch->mask_lin）。 */
+static void ainr_upsample_mask(AinrStepCtx *ctx, int i) {
+    AudioAinrModel *model = ctx->model;
+    AudioDfnScratch *sc = ctx->scratch;
+    const int F = ctx->n_freq, B = ctx->bands;
+    for (int f = 0; f < F; ++f) {
+        float sum = 0.0f;
+        for (int e = 0; e < B; ++e) {
+            const float mask_value =
+                (float)sc->mask[(size_t)e * ctx->dec_width + i] * model->mask_scale;
+            sum += model->erb_M[(size_t)e * F + f] * mask_value;
+        }
+        float col = model->erb_col[f];
+        if (col < 1e-8f) col = 1e-8f;
+        sc->mask_lin[f] = sum / col;
+    }
+}
+
+/* 单频点：低频走 5 阶复数深度滤波，高频用实 mask。
+ * 参数：ctx 块上下文；k 输出帧索引；b 频点；out_re/out_im 输出。
+ * 返回：无。 */
+static void ainr_apply_bin(AinrStepCtx *ctx, int k, int b, float *out_re, float *out_im) {
+    AudioAinrModel *model = ctx->model;
+    AudioCommon *common = ctx->common;
+    AudioDfnScratch *sc = ctx->scratch;
+    const int F = ctx->n_freq, EW = ctx->enc_width;
+    const long long t = ctx->start + k;
+    if (b >= model->df_bins) {
+        const float mask_value = sc->mask_lin[b];
+        const int slot = (int)(t % EW);
+        *out_re = mask_value * common->spec_re[(size_t)slot * F + b];
+        *out_im = mask_value * common->spec_im[(size_t)slot * F + b];
+        return;
+    }
+    float real_acc = 0.0f, imag_acc = 0.0f;
+    for (int q = 0; q < model->df_order; ++q) {
+        const long long ti = t - q;
+        if (ti < 0) continue;
+        const size_t base = ((size_t)q * model->df_bins + b) * 2;
+        const float wr = (float)sc->dfy[base] * model->df_scale;
+        const float wi = (float)sc->dfy[base + 1] * model->df_scale;
+        const int slot = (int)(ti % EW);
+        const float xr = common->spec_re[(size_t)slot * F + b];
+        const float xi = common->spec_im[(size_t)slot * F + b];
+        real_acc += wr * xr - wi * xi;
+        imag_acc += wr * xi + wi * xr;
+    }
+    *out_re = real_acc;
+    *out_im = imag_acc;
+}
+
+/* 6) 单帧深度滤波 / 高频实 mask，写输出谱并复核 VAD。
+ * 参数：ctx 块上下文；k 本块输出帧索引。
+ * 返回：无。 */
+static void ainr_apply_frame(AinrStepCtx *ctx, int k) {
+    AudioCommon *common = ctx->common;
+    AudioDfnScratch *sc = ctx->scratch;
+    const int F = ctx->n_freq;
+
+    ainr_upsample_mask(ctx, k + 3);
+    for (int kk = 0; kk < ctx->model->df.cin; ++kk) {
+        sc->dfx[kk] = sc->dec0[(size_t)kk * ctx->dec_width + k + 3];
+    }
+    audio_ainr_linear_i8(sc->dfx, &ctx->model->df, sc->dfy);
+
+    float *out_re = common->out_re + (size_t)k * F;
+    float *out_im = common->out_im + (size_t)k * F;
+    float out_power = 0.0f;
+    for (int b = 0; b < F; ++b) {
+        ainr_apply_bin(ctx, k, b, &out_re[b], &out_im[b]);
+        out_power += out_re[b] * out_re[b] + out_im[b] * out_im[b];
+    }
+    out_im[0] = 0.0f;
+    out_im[F - 1] = 0.0f;
+
+    /* 噪声主导的帧不算语音，避免 AGC 把残余噪声抬到目标电平。 */
+    if (common->vad_frame[k] && out_power < 0.25f * common->frame_pw[k]) {
+        common->vad_frame[k] = 0;
+    }
+}
+
+/* 旁路：把输入谱按帧拷到输出谱环，并令 VAD=1（无降噪时 AGC 仍可工作）。
+ * 参数：common_module 提供输入/输出谱环；start 块起始帧；nf 本块帧数。
+ * 返回：无。 */
+static void ainr_bypass_block(AudioCommon *common_module, long long start, int nf) {
+    const int F = common_module->n_freq;
+    for (int k = 0; k < nf; ++k) {
+        const int slot = (int)((start + k) % common_module->enc_width);
+        memcpy(common_module->out_re + (size_t)k * F,
+               common_module->spec_re + (size_t)slot * F, (size_t)F * sizeof(float));
+        memcpy(common_module->out_im + (size_t)k * F,
+               common_module->spec_im + (size_t)slot * F, (size_t)F * sizeof(float));
+        common_module->vad_frame[k] = 1;
+    }
+    common_module->vad = 1;
+}
+
+/* 块处理完成后推进块指针与就绪帧数。 */
+static void ainr_finish_block(AudioAinrModel *model_module, AudioCommon *common_module,
+                              long long start, int n_out) {
+    model_module->next_block = start + n_out;
+    common_module->ready_frames = start + n_out;
+    common_module->vad = common_module->vad_frame[n_out - 1];
+    common_module->spec_count -= n_out;
+    if (common_module->spec_count < 0) common_module->spec_count = 0;
+}
+
+/* 计算本拍可处理的块区间：返回可处理帧数（<= block_frames），0 表示本拍没有可处理块。
+ * 参数：model_module 提供块指针；common_module 提供帧数与输出谱环占用；
+ *       start 输出块起始绝对帧号。
+ * 返回：可处理帧数；条件不足返回 0。 */
+static int ainr_block_ready(const AudioAinrModel *model_module,
+                            const AudioCommon *common_module, long long *start) {
+    const long long total = common_module->frames_produced;
+    const long long s = model_module->next_block;
+    *start = s;
+    if (s < 0 || s >= total) return 0;
+    /* 上一块的输出谱还没合成完，先不覆盖输出谱环 */
+    if (common_module->synth_frame < s) return 0;
+    const int block = common_module->block_frames;
+    const long long avail = total - s;
+    /* 非冲刷阶段：等块尾所需的上下文帧全部产出 */
+    if (!common_module->input_done && avail < (long long)block + AUDIO_STREAM_HALO) return 0;
+    return avail < (long long)block ? (int)avail : block;
+}
+
+int audio_ainr_apply(AudioAinrModel *model_module, AudioCommon *common_module,
+                     float *scratch) {
+    int ret = audio_ainr_apply_args_check(model_module, common_module, scratch);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
+
+    long long s = 0;
+    const int n_out = ainr_block_ready(model_module, common_module, &s);
+    if (n_out <= 0) return AUDIO_OK;
+    const int block = common_module->block_frames;
+
+    AudioDfnScratch sc;
+    scratch_layout(&model_module->dims, block, (uint8_t *)scratch, &sc);
+
+    AinrStepCtx ctx;
+    ctx.model = model_module;
+    ctx.common = common_module;
+    ctx.scratch = &sc;
+    ctx.start = s;
+    ctx.total = common_module->frames_produced;
+    ctx.n_out = n_out;
+    ctx.block = block;
+    ctx.enc_width = common_module->enc_width;
+    ctx.dec_width = common_module->dec_width;
+    ctx.n_freq = model_module->n_freq;
+    ctx.bands = model_module->bands;
+    ctx.groups = model_module->groups;
+    ctx.hidden = model_module->hidden;
+    ctx.layers = model_module->dims.n_layers;
+    ctx.cpg = model_module->dims.enc_ch[2] / model_module->groups;
+    ctx.enc_f = model_module->dims.enc_f[2];
+    ctx.gru_ch = model_module->groups * model_module->hidden;
+
+    ainr_erb_features(&ctx);
+    ainr_encode(&ctx);
+    ainr_gru_forward(&ctx);
+    ainr_decode(&ctx);
+    for (int k = 0; k < n_out; ++k) ainr_apply_frame(&ctx, k);
+    ainr_finish_block(model_module, common_module, s, n_out);
+    return AUDIO_OK;
+}
+
+int audio_ainr_bypass(AudioAinrModel *model_module, AudioCommon *common_module) {
+    if (!model_module || !common_module) return AUDIO_AINR_ERROR_PARAM;
+    if (!common_module->spec_re || !common_module->out_re) return AUDIO_AINR_ERROR_PARAM;
+
+    long long s = 0;
+    const int n_out = ainr_block_ready(model_module, common_module, &s);
+    if (n_out <= 0) return AUDIO_OK;
+    ainr_bypass_block(common_module, s, n_out);
+    ainr_finish_block(model_module, common_module, s, n_out);
+    return AUDIO_OK;
 }

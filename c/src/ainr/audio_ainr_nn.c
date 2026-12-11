@@ -6,110 +6,115 @@
 /* 对称 int8 量化范围（与 Python QMAX 一致）。 */
 #define AINR_QMAX 127
 
-static inline int audio_clamp_q(int v) {
-    if (v > AINR_QMAX) return AINR_QMAX;
-    if (v < -AINR_QMAX) return -AINR_QMAX;
-    return v;
+static inline int audio_clamp_q(int value) {
+    if (value > AINR_QMAX) return AINR_QMAX;
+    if (value < -AINR_QMAX) return -AINR_QMAX;
+    return value;
 }
 
 /* 实现见头文件：int8 卷积 + 频率上采样 + requant + LUT 激活。 */
-void audio_ainr_conv2d_i8(const int8_t *x, int H, int W, const AudioAinrConv *L, int8_t *y) {
-    const int M = L->cout, C = L->cin, KH = L->kh, KW = L->kw;
-    const int pad_h = L->pad_h, pad_w = L->pad_w;
-    const int sh = L->stride_h, sw = L->stride_w;
-    const int up = L->up;
-    const int Hin = up ? H * 2 : H;
-    const int Hout = (Hin + 2 * pad_h - KH) / sh + 1;
-    const int Wout = (W + 2 * pad_w - KW) / sw + 1;
-    const float mult = L->mult;
-    const int8_t *lut = L->lut;
+void audio_ainr_conv2d_i8(const int8_t *input, int height, int width,
+                          const AudioAinrConv *layer, int8_t *output) {
+    const int out_ch = layer->cout, in_ch = layer->cin;
+    const int kernel_h = layer->kh, kernel_w = layer->kw;
+    const int pad_h = layer->pad_h, pad_w = layer->pad_w;
+    const int stride_h = layer->stride_h, stride_w = layer->stride_w;
+    const int up = layer->up;
+    const int height_in = up ? height * 2 : height;
+    const int height_out = (height_in + 2 * pad_h - kernel_h) / stride_h + 1;
+    const int width_out = (width + 2 * pad_w - kernel_w) / stride_w + 1;
+    const float mult = layer->mult;
+    const int8_t *lut = layer->lut;
     int idx;
 #pragma omp parallel for schedule(static)
-    for (idx = 0; idx < M * Hout; ++idx) {
-        const int m = idx / Hout;
-        const int oh = idx % Hout;
-        const int8_t *wm = L->w + (size_t)m * C * KH * KW;
-        int8_t *ym = y + ((size_t)m * Hout + oh) * Wout;
-        for (int ow = 0; ow < Wout; ++ow) {
-            int32_t acc = L->bias[m];
-            for (int c = 0; c < C; ++c) {
-                const int8_t *xc = x + (size_t)c * H * W;
-                const int8_t *wc = wm + (size_t)c * KH * KW;
-                for (int kh = 0; kh < KH; ++kh) {
-                    int r = oh * sh - pad_h + kh;
+    for (idx = 0; idx < out_ch * height_out; ++idx) {
+        const int oc = idx / height_out;
+        const int oh = idx % height_out;
+        const int8_t *weight_row = layer->w + (size_t)oc * in_ch * kernel_h * kernel_w;
+        int8_t *out_row = output + ((size_t)oc * height_out + oh) * width_out;
+        for (int ow = 0; ow < width_out; ++ow) {
+            int32_t acc = layer->bias[oc];
+            for (int ic = 0; ic < in_ch; ++ic) {
+                const int8_t *in_plane = input + (size_t)ic * height * width;
+                const int8_t *weight_plane = weight_row + (size_t)ic * kernel_h * kernel_w;
+                for (int kh = 0; kh < kernel_h; ++kh) {
+                    int row_idx = oh * stride_h - pad_h + kh;
                     int ih;
                     if (up) {
-                        if (r < 0 || r >= Hin) continue;
-                        ih = r >> 1;
+                        if (row_idx < 0 || row_idx >= height_in) continue;
+                        ih = row_idx >> 1;
                     } else {
-                        if (r < 0 || r >= H) continue;
-                        ih = r;
+                        if (row_idx < 0 || row_idx >= height) continue;
+                        ih = row_idx;
                     }
-                    const int8_t *row = xc + (size_t)ih * W;
-                    for (int kw = 0; kw < KW; ++kw) {
-                        int iw = ow * sw - pad_w + kw;
-                        if (iw < 0 || iw >= W) continue;
-                        acc += (int32_t)row[iw] * (int32_t)wc[kh * KW + kw];
+                    const int8_t *in_row = in_plane + (size_t)ih * width;
+                    for (int kw = 0; kw < kernel_w; ++kw) {
+                        int col_idx = ow * stride_w - pad_w + kw;
+                        if (col_idx < 0 || col_idx >= width) continue;
+                        acc += (int32_t)in_row[col_idx] *
+                               (int32_t)weight_plane[kh * kernel_w + kw];
                     }
                 }
             }
-            int q = audio_clamp_q((int)lrintf((float)acc * mult));
-            ym[ow] = lut[q + 128];
+            const int q = audio_clamp_q((int)lrintf((float)acc * mult));
+            out_row[ow] = lut[q + 128];
         }
     }
 }
 
 /* 实现见头文件：int8 全连接。 */
-void audio_ainr_linear_i8(const int8_t *x, const AudioAinrLinear *L, int8_t *y) {
-    const int M = L->cout, C = L->cin;
-    const float mult = L->mult;
-    for (int j = 0; j < M; ++j) {
-        int32_t acc = L->bias[j];
-        const int8_t *wj = L->w + (size_t)j * C;
-        for (int k = 0; k < C; ++k) acc += (int32_t)wj[k] * (int32_t)x[k];
-        y[j] = (int8_t)audio_clamp_q((int)lrintf((float)acc * mult));
+void audio_ainr_linear_i8(const int8_t *input, const AudioAinrLinear *layer, int8_t *output) {
+    const int out_ch = layer->cout, in_ch = layer->cin;
+    const float mult = layer->mult;
+    for (int j = 0; j < out_ch; ++j) {
+        int32_t acc = layer->bias[j];
+        const int8_t *weight_row = layer->w + (size_t)j * in_ch;
+        for (int k = 0; k < in_ch; ++k) acc += (int32_t)weight_row[k] * (int32_t)input[k];
+        output[j] = (int8_t)audio_clamp_q((int)lrintf((float)acc * mult));
     }
 }
 
 /* 实现见头文件：GRU 单元（线性 + sigmoid/tanh LUT + 逐元素组合）。 */
-void audio_ainr_gru_cell(const int8_t *x, int8_t *h, const AudioAinrGRU *G,
-                         int8_t *zbuf, int8_t *rbuf, int8_t *rh, int8_t *n, int8_t *cat) {
-    const int Hd = G->hidden, Cin = G->cin, Cat = Cin + Hd;
-    memcpy(cat, x, (size_t)Cin);
-    memcpy(cat + Cin, h, (size_t)Hd);
+void audio_ainr_gru_cell(const int8_t *input, int8_t *state, const AudioAinrGRU *gru,
+                         int8_t *zbuf, int8_t *rbuf, int8_t *rh, int8_t *nbuf,
+                         int8_t *catbuf) {
+    const int hidden = gru->hidden, in_ch = gru->cin, cat_ch = in_ch + hidden;
+    memcpy(catbuf, input, (size_t)in_ch);
+    memcpy(catbuf + in_ch, state, (size_t)hidden);
 
     /* z, r = sigmoid(Wzr * [x, h]) */
-    for (int j = 0; j < 2 * Hd; ++j) {
-        int32_t acc = G->bzr[j];
-        const int8_t *wj = G->wzr + (size_t)j * Cat;
-        for (int k = 0; k < Cat; ++k) acc += (int32_t)wj[k] * (int32_t)cat[k];
-        int q = audio_clamp_q((int)lrintf((float)acc * G->mult_zr));
-        int8_t g = G->lut_sig[q + 128];
-        if (j < Hd) zbuf[j] = g;
-        else rbuf[j - Hd] = g;
+    for (int j = 0; j < 2 * hidden; ++j) {
+        int32_t acc = gru->bzr[j];
+        const int8_t *weight_row = gru->wzr + (size_t)j * cat_ch;
+        for (int k = 0; k < cat_ch; ++k) acc += (int32_t)weight_row[k] * (int32_t)catbuf[k];
+        const int q = audio_clamp_q((int)lrintf((float)acc * gru->mult_zr));
+        const int8_t gate = gru->lut_sig[q + 128];
+        if (j < hidden) zbuf[j] = gate;
+        else rbuf[j - hidden] = gate;
     }
 
     /* rh = quant(r * h, s_g) */
-    for (int j = 0; j < Hd; ++j) {
+    for (int j = 0; j < hidden; ++j) {
         rh[j] = (int8_t)audio_clamp_q(
-            (int)lrintf((float)rbuf[j] * (float)h[j] * G->s_gate));
+            (int)lrintf((float)rbuf[j] * (float)state[j] * gru->s_gate));
     }
 
-    memcpy(cat + Cin, rh, (size_t)Hd);
+    memcpy(catbuf + in_ch, rh, (size_t)hidden);
 
     /* n = tanh(Wn * [x, rh]) */
-    for (int j = 0; j < Hd; ++j) {
-        int32_t acc = G->bn[j];
-        const int8_t *wj = G->wn + (size_t)j * Cat;
-        for (int k = 0; k < Cat; ++k) acc += (int32_t)wj[k] * (int32_t)cat[k];
-        int q = audio_clamp_q((int)lrintf((float)acc * G->mult_n));
-        n[j] = G->lut_tanh[q + 128];
+    for (int j = 0; j < hidden; ++j) {
+        int32_t acc = gru->bn[j];
+        const int8_t *weight_row = gru->wn + (size_t)j * cat_ch;
+        for (int k = 0; k < cat_ch; ++k) acc += (int32_t)weight_row[k] * (int32_t)catbuf[k];
+        const int q = audio_clamp_q((int)lrintf((float)acc * gru->mult_n));
+        nbuf[j] = gru->lut_tanh[q + 128];
     }
 
     /* h = (1 - z) * n + z * h */
-    for (int j = 0; j < Hd; ++j) {
-        float zg = (float)zbuf[j] * G->s_gate;
-        float v = (1.0f - zg) * ((float)n[j] * G->n_scale) + zg * (float)h[j];
-        h[j] = (int8_t)audio_clamp_q((int)lrintf(v));
+    for (int j = 0; j < hidden; ++j) {
+        const float gate = (float)zbuf[j] * gru->s_gate;
+        const float value = (1.0f - gate) * ((float)nbuf[j] * gru->n_scale) +
+                            gate * (float)state[j];
+        state[j] = (int8_t)audio_clamp_q((int)lrintf(value));
     }
 }

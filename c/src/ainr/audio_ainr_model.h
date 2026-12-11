@@ -47,6 +47,9 @@ typedef struct {
     int8_t *hstate;       /* [n_layers][groups][hidden] GRU 隐状态 */
     int8_t *ghist;        /* [AUDIO_STREAM_HIST][groups*hidden] g 历史环 */
     long long gru_next;   /* 下一个待处理的绝对帧号 */
+    long long next_block; /* 下一个待处理的块起始帧号 */
+    float vad_noise_db;   /* VAD：自适应噪声底（帧能量 dB） */
+    int vad_hang;         /* VAD：语音挂起帧数（避免字间抖动） */
 } AudioAinrModel;
 
 typedef struct {
@@ -59,7 +62,8 @@ typedef struct {
 
 /* 扫描 int8 参数包并计算初始化所需内存（常驻部分）。
  * 参数：path 参数包路径；meta 输出模型维度信息（可为 NULL）；bytes 输出常驻字节数。
- * 返回：0 成功；文件损坏/版本不匹配返回 -1。 */
+ * 返回：AUDIO_OK 成功；文件读写失败返回 AUDIO_AINR_ERROR_IO；
+ *       参数包损坏/版本不匹配返回 AUDIO_AINR_ERROR_FORMAT；参数非法返回 AUDIO_AINR_ERROR_PARAM。 */
 int audio_ainr_get_size(const char *path, AudioAinrMeta *meta, size_t *bytes);
 
 /* 返回一个块所需临时工作区字节数。
@@ -67,17 +71,24 @@ int audio_ainr_get_size(const char *path, AudioAinrMeta *meta, size_t *bytes);
 int audio_ainr_get_scratch_size(const AudioAinrMeta *meta, int block_frames, size_t *bytes);
 
 /* 在内存池上初始化模型：读取参数包、分配层结构与权重、GRU 状态缓冲。 */
-int audio_ainr_init(AudioAinrModel *m, const char *path, AudioArena *arena);
+int audio_ainr_init(AudioAinrModel *model_module, const char *path, AudioArena *arena);
 
 /* 清空模型句柄（不释放内存池）。 */
-void audio_ainr_deinit(AudioAinrModel *m);
+void audio_ainr_deinit(AudioAinrModel *model_module);
 
 /* 复位流式状态：GRU 隐状态与 g 历史清零，帧指针归零。 */
-void audio_ainr_reset(AudioAinrModel *m);
+void audio_ainr_reset(AudioAinrModel *model_module);
 
-/* 处理一个块：从帧 s 开始，产出帧 [s, s+N)（末尾不足 N 帧时按实际帧数）。
- * 参数：m 已初始化；common 提供输入谱环与输出谱环；scratch 临时区；s 块起始帧号。
- * 返回：0 成功；参数非法或维度不匹配返回 -1。 */
-int audio_ainr_step(AudioAinrModel *m, AudioCommon *c, float *scratch, long long s);
+/* 频域处理入口：每次处理一个块，把降噪后的频谱写入输出谱环。
+ * 参数：model_module 已初始化；common_module 提供输入/输出谱环与 VAD 缓冲；
+ *       scratch 临时区。
+ * 返回：AUDIO_OK 成功（或本拍无可处理块）；参数非法或维度不匹配返回 AUDIO_AINR_ERROR_PARAM。 */
+int audio_ainr_apply(AudioAinrModel *model_module, AudioCommon *common_module,
+                     float *scratch);
+
+/* 旁路入口（不启降噪时使用）：跳过模型，把输入谱按块搬到输出谱环，VAD 置 1。
+ * 参数：model_module 提供块指针；common_module 提供输入/输出谱环。
+ * 返回：AUDIO_OK 成功（或本拍无可处理块）；参数非法返回 AUDIO_AINR_ERROR_PARAM。 */
+int audio_ainr_bypass(AudioAinrModel *model_module, AudioCommon *common_module);
 
 #endif

@@ -12,12 +12,14 @@
  *       out    输出缓冲区指针（函数内 malloc，调用方负责 free）；
  *       n_samples 输出采样点数；
  *       sample_rate 输出采样率。
- * 返回：0 成功；-1 打开失败、格式不支持（非 PCM16/非单声道）或数据截断。 */
+ * 返回：AUDIO_OK 成功；打开/读取失败返回 AUDIO_WAV_ERROR_IO，头字段非法返回 AUDIO_WAV_ERROR_FORMAT，
+ *       非 PCM16/非单声道返回 AUDIO_WAV_ERROR_UNSUPPORTED，内存不足返回 AUDIO_WAV_ERROR_MEM。 */
 int audio_wav_read_mono16(const char *path, float **out, int *n_samples, int *sample_rate);
 
 /* 将 float 采样写为单声道 16-bit PCM WAV（超出 [-1,1] 自动截断）。
- * 参数：path 输出路径；x 采样数据；n_samples 采样点数；sample_rate 采样率。
- * 返回：0 成功；-1 文件创建/写入失败。 */
-int audio_wav_write_mono16(const char *path, const float *x, int n_samples, int sample_rate);
+ * 参数：path 输出路径；samples 采样数据；n_samples 采样点数；sample_rate 采样率。
+ * 返回：AUDIO_OK 成功；文件创建失败返回 AUDIO_WAV_ERROR_IO，内存不足返回 AUDIO_WAV_ERROR_MEM。 */
+int audio_wav_write_mono16(const char *path, const float *samples, int n_samples,
+                           int sample_rate);
 
 #endif

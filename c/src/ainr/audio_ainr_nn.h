@@ -47,17 +47,20 @@ typedef struct {
 } AudioAinrGRU;
 
 /* int8 二维卷积（支持 stride 与频率上采样，激活用 LUT）。
- * 参数：x 输入 [cin][H][W]；H/W 输入高/宽；L 层参数；y 输出 [cout][Hout][Wout]。
+ * 参数：input 输入 [cin][height][width]；height/width 输入高/宽；
+ *       layer 层参数；output 输出 [cout][Hout][Wout]。
  * 返回：无。 */
-void audio_ainr_conv2d_i8(const int8_t *x, int H, int W, const AudioAinrConv *L, int8_t *y);
+void audio_ainr_conv2d_i8(const int8_t *input, int height, int width,
+                          const AudioAinrConv *layer, int8_t *output);
 
 /* int8 全连接（无激活），主要用于深度滤波系数头。
- * 参数：x 输入 [cin]；L 层参数；y 输出 [cout]。 */
-void audio_ainr_linear_i8(const int8_t *x, const AudioAinrLinear *L, int8_t *y);
+ * 参数：input 输入 [cin]；layer 层参数；output 输出 [cout]。 */
+void audio_ainr_linear_i8(const int8_t *input, const AudioAinrLinear *layer, int8_t *output);
 
-/* 单组单层 GRU 单元：x [cin]、h [hidden]（原地更新）。
- * 参数：zbuf/rbuf/rh/n 各 [hidden]，cat [cin+hidden]，均为调用方提供的临时区。 */
-void audio_ainr_gru_cell(const int8_t *x, int8_t *h, const AudioAinrGRU *G,
-                         int8_t *zbuf, int8_t *rbuf, int8_t *rh, int8_t *n, int8_t *cat);
+/* 单组单层 GRU 单元：input [cin]、state [hidden]（原地更新）。
+ * 参数：zbuf/rbuf/rh/nbuf 各 [hidden]，catbuf [cin+hidden]，均为调用方提供的临时区。 */
+void audio_ainr_gru_cell(const int8_t *input, int8_t *state, const AudioAinrGRU *gru,
+                         int8_t *zbuf, int8_t *rbuf, int8_t *rh, int8_t *nbuf,
+                         int8_t *catbuf);
 
 #endif

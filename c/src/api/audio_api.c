@@ -4,23 +4,27 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "audio_agc.h"
 #include "audio_ainr_model.h"
 #include "audio_common.h"
+#include "audio_error.h"
 #include "audio_fft_stft.h"
 #include "audio_mem.h"
 
 /* 统一 API 的内部实现，全部成员分配于调用方提供的内存池中。
  * 字段布局只在本文件可见，避免上层依赖模块细节。 */
 struct AudioApi {
-    AudioCommon common;  /* 共享上下文：会话参数 + 输入/输出谱环 */
-    AudioAinrModel ainr; /* int8 降噪模型（常驻参数、权重与 GRU 状态） */
-    AudioStft stft;      /* 流式 STFT/iSTFT 前端（窗 + 环形缓冲 + OLA） */
-    float *scratch;      /* 各模块 process 共用的临时工作区 */
-    size_t scratch_bytes;/* scratch 字节数，便于调试 */
-    size_t pool_bytes;   /* 初始化时使用的池大小，便于调试 */
-    int block_frames;    /* 每块帧数 */
-    long long block_start;/* 下一个待处理块的起始帧 */
-    int flushing;        /* 1：输入已结束，允许用零帧补齐块尾 */
+    AudioCommon common_module;  /* 共享上下文：会话参数 + 输入/输出谱环 + VAD */
+    AudioAinrModel ainr_module; /* int8 降噪模型（常驻参数、权重与 GRU 状态） */
+    AudioStft stft_module;      /* 流式 STFT/iSTFT 前端（窗 + 环形缓冲 + OLA） */
+    AudioAgc agc_module;        /* 自动增益控制（按 VAD 门控） */
+
+    float *scratch;       /* 各模块 apply 共用的临时工作区 */
+    size_t scratch_bytes; /* scratch 字节数，便于调试 */
+    size_t pool_bytes;    /* 初始化时使用的池大小，便于调试 */
+    int block_frames;     /* 每块帧数 */
+    int ainr_flag;        /* 1：启用降噪 */
+    int agc_flag;         /* 1：启用 AGC */
 };
 
 /* 统一内存规划：只记录各模块 get_size 的结果与分配顺序，不写任何内存。 */
@@ -44,60 +48,87 @@ static size_t handle_bytes(void) {
     return audio_mem_align_up(sizeof(struct AudioApi), AUDIO_MEM_ALIGN);
 }
 
+/* 把子模块错误码合成为对外错误码：AUDIO_API_ERROR_BASE + 内层错误码。
+ * 参数：ret 子模块返回值（AUDIO_OK 或本 API 段错误码原样返回）。
+ * 返回：合成后的对外错误码。 */
+static int audio_api_wrap(int ret) {
+    if (ret == AUDIO_OK) return AUDIO_OK;
+    if (ret <= AUDIO_API_ERROR_BASE) return ret;
+    return AUDIO_API_ERROR_BASE + ret;
+}
+
 /* ---------------- 参数保护性校验 ---------------- */
 
 /* 配置项校验：模型路径非空，采样点数上限为正，块帧数合法。 */
 static int audio_api_config_check(const AudioApiConfig *cfg) {
-    if (!cfg || !cfg->model_path || cfg->model_path[0] == '\0') return -1;
-    if (cfg->max_samples <= 0) return -1;
-    if (cfg->block_frames != 0 && cfg->block_frames < 2 * AUDIO_STREAM_HALO) return -1;
-    return 0;
+    if (!cfg || !cfg->model_path || cfg->model_path[0] == '\0') return AUDIO_API_ERROR_PARAM;
+    if (cfg->max_samples <= 0) return AUDIO_API_ERROR_PARAM;
+    if (cfg->block_frames != 0 && cfg->block_frames < 2 * AUDIO_STREAM_HALO) {
+        return AUDIO_API_ERROR_PARAM;
+    }
+    return AUDIO_OK;
 }
 
 /* get_size 入参保护：校验配置与输出指针。 */
 static int audio_api_get_size_args_check(const AudioApiConfig *cfg, const size_t *bytes) {
-    if (!bytes) return -1;
+    if (!bytes) return AUDIO_API_ERROR_PARAM;
     return audio_api_config_check(cfg);
 }
 
 /* init 入参保护：校验句柄指针、内存池（非空且 16 字节对齐）、配置。 */
 static int audio_api_init_args_check(AudioApi **out_api, const void *pool,
                                      size_t pool_size, const AudioApiConfig *cfg) {
-    if (!out_api || !pool || pool_size == 0) return -1;
+    if (!out_api || !pool || pool_size == 0) return AUDIO_API_ERROR_PARAM;
     if (((uintptr_t)pool & (AUDIO_MEM_ALIGN - 1u)) != 0) {
         fprintf(stderr, "memory pool must be %u-byte aligned\n", AUDIO_MEM_ALIGN);
-        return -1;
+        return AUDIO_API_ERROR_PARAM;
     }
     return audio_api_config_check(cfg);
 }
 
-/* process 入参保护：校验已初始化句柄、输入输出指针与采样点范围。 */
-static int audio_api_process_args_check(const AudioApi *api, const float *in,
-                                        int n_samples, const float *out) {
-    if (!api || !in || !out || !api->scratch) return -1;
-    const int pad = api->stft.n_fft / 2;
-    if (n_samples <= pad || n_samples > api->common.max_samples) return -1;
-    return 0;
+/* apply 入参保护：校验已初始化句柄、输入输出指针与单次样本数（1..hop）。 */
+static int audio_api_apply_args_check(const AudioApi *api_module, const float *input,
+                                      int n_samples, const float *out) {
+    if (!api_module || !input || !out || !api_module->scratch) return AUDIO_API_ERROR_PARAM;
+    if (n_samples <= 0) return AUDIO_API_ERROR_PARAM;
+    if (n_samples > api_module->stft_module.hop) return AUDIO_API_ERROR_PARAM;
+    return AUDIO_OK;
 }
 
 /* ---------------- 统一内存规划 ---------------- */
 
 static int audio_api_plan_build(const AudioApiConfig *cfg, AudioApiPlan *plan) {
-    if (!plan) return -1;
+    if (!plan) return AUDIO_API_ERROR_PARAM;
     memset(plan, 0, sizeof(*plan));
 
     const int bf = cfg->block_frames > 0 ? cfg->block_frames : AUDIO_STREAM_BLOCK_DEFAULT;
-    if (bf < 2 * AUDIO_STREAM_HALO) return -1;
+    if (bf < 2 * AUDIO_STREAM_HALO) return AUDIO_API_ERROR_PARAM;
     plan->block_frames = bf;
 
     AudioAinrMeta *meta = &plan->ainr_meta;
-    if (audio_ainr_get_size(cfg->model_path, meta, &plan->model_bytes) != 0) return -1;
-    if (audio_stft_get_size(meta->n_fft, meta->hop, &plan->stft_bytes) != 0) return -1;
-    if (audio_common_get_size(meta->n_freq, bf, &plan->common_bytes) != 0) return -1;
+    int ret = audio_ainr_get_size(cfg->model_path, meta, &plan->model_bytes);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
+    ret = audio_stft_get_size(meta->n_fft, meta->hop, &plan->stft_bytes);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
+    ret = audio_common_get_size(meta->n_freq, bf, &plan->common_bytes);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
 
-    size_t stft_scratch = 0, ainr_scratch = 0;
-    if (audio_stft_get_scratch_size(meta->n_fft, &stft_scratch) != 0) return -1;
-    if (audio_ainr_get_scratch_size(meta, bf, &ainr_scratch) != 0) return -1;
+    size_t stft_scratch = 0;
+    size_t ainr_scratch = 0;
+    ret = audio_stft_get_scratch_size(meta->n_fft, &stft_scratch);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
+    ret = audio_ainr_get_scratch_size(meta, bf, &ainr_scratch);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
     plan->scratch_bytes = stft_scratch > ainr_scratch ? stft_scratch : ainr_scratch;
 
     size_t used = handle_bytes();
@@ -106,167 +137,218 @@ static int audio_api_plan_build(const AudioApiConfig *cfg, AudioApiPlan *plan) {
     used = add_alloc(used, plan->common_bytes);
     used = add_alloc(used, plan->scratch_bytes);
     plan->total_bytes = used;
-    return 0;
+    return AUDIO_OK;
 }
 
 /* ---------------- 对外 API ---------------- */
 
 int audio_api_get_size(const AudioApiConfig *cfg, size_t *bytes) {
-    if (audio_api_get_size_args_check(cfg, bytes) != 0) return -1;
+    int ret = audio_api_get_size_args_check(cfg, bytes);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
     AudioApiPlan plan;
-    if (audio_api_plan_build(cfg, &plan) != 0) return -1;
+    ret = audio_api_plan_build(cfg, &plan);
+    if (ret != AUDIO_OK) {
+        return audio_api_wrap(ret);
+    }
     *bytes = plan.total_bytes;
-    return 0;
+    return AUDIO_OK;
 }
 
-int audio_api_init(AudioApi **out_api, void *pool, size_t pool_size, const AudioApiConfig *cfg) {
-    if (audio_api_init_args_check(out_api, pool, pool_size, cfg) != 0) return -1;
+/* 初始化模型、STFT、common、scratch 与 AGC。
+ * 参数：api_module 句柄；plan 内存规划；cfg 配置；arena 内存池。
+ * 返回：AUDIO_OK 成功；否则原样返回失败模块的错误码。 */
+static int api_init_modules(struct AudioApi *api_module, const AudioApiPlan *plan,
+                            const AudioApiConfig *cfg, AudioArena *arena) {
+    int ret = audio_ainr_init(&api_module->ainr_module, cfg->model_path, arena);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
+    ret = audio_stft_init(&api_module->stft_module, plan->ainr_meta.n_fft,
+                          plan->ainr_meta.hop, arena);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
+    ret = audio_common_init(&api_module->common_module, plan->ainr_meta.n_fft,
+                            plan->ainr_meta.hop, plan->ainr_meta.n_freq,
+                            plan->block_frames, cfg->max_samples, arena);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
+    if (plan->scratch_bytes > 0) {
+        api_module->scratch = (float *)audio_arena_alloc(arena, plan->scratch_bytes);
+        if (!api_module->scratch) return AUDIO_API_ERROR_MEM;
+    }
+    api_module->scratch_bytes = plan->scratch_bytes;
+    api_module->block_frames = plan->block_frames;
+    api_module->ainr_flag = cfg->ainr_flag != 0;
+    api_module->agc_flag = cfg->agc_flag != 0;
+    return audio_agc_init(&api_module->agc_module, plan->ainr_meta.hop,
+                          AUDIO_AGC_TARGET_DB_DEFAULT);
+}
+
+/* 维度一致性与内存规划自检。
+ * 参数：api_module 句柄；plan 内存规划；arena 内存池。
+ * 返回：AUDIO_OK 一致；AUDIO_API_ERROR_PARAM 维度不匹配；AUDIO_API_ERROR_MEM 规划不一致。 */
+static int api_check_init(const struct AudioApi *api_module, const AudioApiPlan *plan,
+                          const AudioArena *arena) {
+    if (api_module->stft_module.n_freq != api_module->ainr_module.n_freq) {
+        fprintf(stderr, "stft/model param mismatch\n");
+        return AUDIO_API_ERROR_PARAM;
+    }
+    if (api_module->common_module.n_freq != api_module->ainr_module.n_freq) {
+        fprintf(stderr, "common/model param mismatch\n");
+        return AUDIO_API_ERROR_PARAM;
+    }
+    if (api_module->common_module.hop != api_module->ainr_module.hop) {
+        fprintf(stderr, "common/model hop mismatch\n");
+        return AUDIO_API_ERROR_PARAM;
+    }
+    if (audio_arena_used(arena) != plan->total_bytes) {
+        fprintf(stderr, "memory plan mismatch: used %zu, expected %zu\n",
+                audio_arena_used(arena), plan->total_bytes);
+        return AUDIO_API_ERROR_MEM;
+    }
+    return AUDIO_OK;
+}
+
+int audio_api_init(AudioApi **out_api, void *pool, size_t pool_size,
+                   const AudioApiConfig *cfg) {
+    int ret = audio_api_init_args_check(out_api, pool, pool_size, cfg);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
 
     AudioApiPlan plan;
-    if (audio_api_plan_build(cfg, &plan) != 0) return -1;
+    ret = audio_api_plan_build(cfg, &plan);
+    if (ret != AUDIO_OK) {
+        return audio_api_wrap(ret);
+    }
     if (pool_size < plan.total_bytes) {
         fprintf(stderr, "pool too small: need %zu, got %zu\n", plan.total_bytes, pool_size);
-        return -1;
+        return AUDIO_API_ERROR_MEM;
     }
 
     AudioArena arena;
     audio_arena_init(&arena, pool, pool_size);
+    struct AudioApi *api_module =
+        (struct AudioApi *)audio_arena_alloc(&arena, handle_bytes());
+    if (!api_module) return AUDIO_API_ERROR_MEM;
+    memset(api_module, 0, sizeof(*api_module));
+    api_module->pool_bytes = pool_size;
 
-    /* 1) 句柄（池首，按对齐长度分配） */
-    struct AudioApi *api = (struct AudioApi *)audio_arena_alloc(&arena, handle_bytes());
-    if (!api) return -1;
-    memset(api, 0, sizeof(*api));
-
-    /* 2) int8 模型：常驻参数、权重与 GRU 状态 */
-    if (audio_ainr_init(&api->ainr, cfg->model_path, &arena) != 0) return -1;
-
-    /* 3) 流式 STFT/iSTFT 前端 */
-    if (audio_stft_init(&api->stft, plan.ainr_meta.n_fft, plan.ainr_meta.hop, &arena) != 0) {
-        return -1;
+    ret = api_init_modules(api_module, &plan, cfg, &arena);
+    if (ret != AUDIO_OK) {
+        return audio_api_wrap(ret);
     }
-
-    /* 4) 共享上下文：谱环 */
-    if (audio_common_init(&api->common, plan.ainr_meta.n_fft, plan.ainr_meta.hop,
-                          plan.ainr_meta.n_freq, plan.block_frames,
-                          cfg->max_samples, &arena) != 0) {
-        return -1;
+    ret = api_check_init(api_module, &plan, &arena);
+    if (ret != AUDIO_OK) {
+        return audio_api_wrap(ret);
     }
-
-    /* 5) 各模块共用 scratch */
-    if (plan.scratch_bytes > 0) {
-        api->scratch = (float *)audio_arena_alloc(&arena, plan.scratch_bytes);
-        if (!api->scratch) return -1;
-    }
-    api->scratch_bytes = plan.scratch_bytes;
-    api->pool_bytes = pool_size;
-    api->block_frames = plan.block_frames;
-
-    /* 维度一致性检查：STFT / common / 模型必须使用同一套 STFT 参数 */
-    if (api->stft.n_freq != api->ainr.n_freq || api->common.n_freq != api->ainr.n_freq ||
-        api->common.hop != api->ainr.hop) {
-        fprintf(stderr, "stft/model param mismatch\n");
-        return -1;
-    }
-
-    /* 尺寸自检：规划结果必须与实际切分完全一致，防止公式漂移 */
-    if (audio_arena_used(&arena) != plan.total_bytes) {
-        fprintf(stderr, "memory plan mismatch: used %zu, expected %zu\n",
-                audio_arena_used(&arena), plan.total_bytes);
-        return -1;
-    }
-    *out_api = api;
-    return 0;
+    *out_api = api_module;
+    return AUDIO_OK;
 }
 
-/* 跑一个可处理的块：产出帧 -> 逐帧合成。 */
-static int audio_api_pump(AudioApi *api, float *out, int n_out) {
-    AudioCommon *c = &api->common;
-    for (;;) {
-        const long long s = api->block_start;
-        if (s >= c->frames_produced) break;
-        /* 非冲刷阶段：必须等块尾需要的上下文帧全部产出 */
-        if (!api->flushing &&
-            c->frames_produced < s + (long long)api->block_frames + AUDIO_STREAM_HALO) {
-            break;
-        }
-        if (audio_ainr_step(&api->ainr, c, api->scratch, s) != 0) return -1;
+int audio_api_hop(const AudioApi *api_module) {
+    if (!api_module) return AUDIO_API_ERROR_PARAM;
+    return api_module->stft_module.hop;
+}
 
-        long long avail = c->frames_produced - s;
-        const int nf = avail < (long long)api->block_frames ? (int)avail : api->block_frames;
-        for (int k = 0; k < nf; ++k) {
-            if (audio_stft_synthesize_frame(
-                    &api->stft, c, api->scratch,
-                    c->out_re + (size_t)k * c->n_freq,
-                    c->out_im + (size_t)k * c->n_freq,
-                    s + k, out, n_out) != 0) {
-                return -1;
+int audio_api_apply(AudioApi *api_module, const float *input, int n_samples, float *out) {
+    int ret = audio_api_apply_args_check(api_module, input, n_samples, out);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
+
+    AudioCommon *common_module = &api_module->common_module;
+    AudioAinrModel *ainr_module = &api_module->ainr_module;
+    AudioStft *stft_module = &api_module->stft_module;
+    AudioAgc *agc_module = &api_module->agc_module;
+    float *scratch = api_module->scratch;
+
+    /* 一拍（10 ms）：FFT 缓存拼帧 -> 分块降噪 -> 合成一帧 -> AGC */
+    ret = audio_fft_apply(stft_module, common_module, scratch, input, n_samples);
+    if (ret != AUDIO_OK) {
+        return audio_api_wrap(ret);
+    }
+    if (api_module->ainr_flag) {
+        ret = audio_ainr_apply(ainr_module, common_module, scratch);
+    } else {
+        ret = audio_ainr_bypass(ainr_module, common_module);
+    }
+    if (ret != AUDIO_OK) {
+        return audio_api_wrap(ret);
+    }
+
+    const int produced = audio_ifft_apply(stft_module, common_module, scratch, out,
+                                          stft_module->hop);
+    if (produced < 0) {
+        return audio_api_wrap(produced);
+    }
+    if (api_module->agc_flag) {
+        ret = audio_agc_apply(agc_module, common_module, out, scratch);
+        if (ret != AUDIO_OK) {
+            return audio_api_wrap(ret);
+        }
+    }
+    return produced;
+}
+
+/* 排空判断：输入已冲刷、所有帧已合成、且尾部样本已输出。 */
+static int audio_api_drained(const AudioApi *api_module) {
+    const AudioCommon *common_module = &api_module->common_module;
+    const AudioStft *stft_module = &api_module->stft_module;
+    if (!common_module->input_done) return 0;
+    if (common_module->synth_frame < common_module->frames_produced) return 0;
+    return stft_module->emitted >= (long long)stft_module->pad + stft_module->in_count;
+}
+
+int audio_api_flush(AudioApi *api_module, float *out, int out_cap) {
+    if (!api_module || !out || out_cap <= 0) return AUDIO_API_ERROR_PARAM;
+
+    AudioCommon *common_module = &api_module->common_module;
+    AudioAinrModel *ainr_module = &api_module->ainr_module;
+    AudioStft *stft_module = &api_module->stft_module;
+    AudioAgc *agc_module = &api_module->agc_module;
+    float *scratch = api_module->scratch;
+
+    /* 首次调用送入尾部反射，此后逐拍排空残余帧与尾部样本 */
+    int ret = audio_fft_flush(stft_module, common_module, scratch);
+    if (ret != AUDIO_OK) {
+        return audio_api_wrap(ret);
+    }
+    while (!audio_api_drained(api_module)) {
+        if (api_module->ainr_flag) {
+            ret = audio_ainr_apply(ainr_module, common_module, scratch);
+        } else {
+            ret = audio_ainr_bypass(ainr_module, common_module);
+        }
+        if (ret != AUDIO_OK) {
+            return audio_api_wrap(ret);
+        }
+
+        const int produced = audio_ifft_apply(stft_module, common_module, scratch, out,
+                                              out_cap);
+        if (produced < 0) {
+            return audio_api_wrap(produced);
+        }
+        if (api_module->agc_flag) {
+            ret = audio_agc_apply(agc_module, common_module, out, scratch);
+            if (ret != AUDIO_OK) {
+                return audio_api_wrap(ret);
             }
         }
-        api->block_start += api->block_frames;
-        c->spec_count -= api->block_frames;
-        if (c->spec_count < 0) c->spec_count = 0;
-        c->out_count = 0;
+        if (produced > 0) return produced;
     }
-    return 0;
+    return AUDIO_OK;
 }
 
-/* 顺序喂入 n 个样本（每 hop 一次），每次喂完尝试推进模型块。 */
-static int audio_api_feed(AudioApi *api, const float *in, int n, float *out, int n_out) {
-    int pos = 0;
-    while (pos < n) {
-        int chunk = n - pos;
-        if (chunk > api->stft.hop) chunk = api->stft.hop;
-        if (audio_stft_analyze(&api->stft, &api->common, api->scratch, in + pos, chunk) != 0) {
-            return -1;
-        }
-        pos += chunk;
-        if (audio_api_pump(api, out, n_out) != 0) return -1;
-    }
-    return 0;
-}
-
-/* 倒序喂入 n 个样本（用于反射填充），每次一个样本。 */
-static int audio_api_feed_reversed(AudioApi *api, const float *base, int n,
-                                   float *out, int n_out) {
-    for (int i = 0; i < n; ++i) {
-        const float v = base[-i];
-        if (audio_stft_analyze(&api->stft, &api->common, api->scratch, &v, 1) != 0) return -1;
-        if (audio_api_pump(api, out, n_out) != 0) return -1;
-    }
-    return 0;
-}
-
-int audio_api_process(AudioApi *api, const float *in, int n_samples, float *out) {
-    if (audio_api_process_args_check(api, in, n_samples, out) != 0) return -1;
-
-    AudioCommon *c = &api->common;
-    AudioStft *st = &api->stft;
-    const int pad = st->pad;
-
-    audio_common_reset(c);
-    audio_ainr_reset(&api->ainr);
-    audio_stft_reset(st);
-    api->block_start = 0;
-    api->flushing = 0;
-
-    /* 1) 首部反射：in[pad], in[pad-1], ..., in[1]（等价 torch.stft 的 reflect 填充） */
-    if (audio_api_feed_reversed(api, in + pad, pad, out, n_samples) != 0) return -1;
-    /* 2) 正式信号 */
-    if (audio_api_feed(api, in, n_samples, out, n_samples) != 0) return -1;
-    /* 3) 尾部反射：in[n-2], in[n-3], ..., in[n-1-pad] */
-    if (audio_api_feed_reversed(api, in + n_samples - 2, pad, out, n_samples) != 0) return -1;
-    /* 4) 冲刷：用零帧补齐块尾并处理完所有帧 */
-    api->flushing = 1;
-    if (audio_api_pump(api, out, n_samples) != 0) return -1;
-    /* 5) 输出尾部剩余样本（单边窗归一化，与离线一致） */
-    if (audio_stft_flush(st, out, n_samples) != 0) return -1;
-    return 0;
-}
-
-void audio_api_deinit(AudioApi *api) {
-    if (!api) return;
-    audio_ainr_deinit(&api->ainr);
-    audio_stft_deinit(&api->stft);
-    audio_common_deinit(&api->common);
-    memset(api, 0, sizeof(*api));
+void audio_api_deinit(AudioApi *api_module) {
+    if (!api_module) return;
+    audio_ainr_deinit(&api_module->ainr_module);
+    audio_stft_deinit(&api_module->stft_module);
+    audio_common_deinit(&api_module->common_module);
+    audio_agc_deinit(&api_module->agc_module);
+    memset(api_module, 0, sizeof(*api_module));
 }

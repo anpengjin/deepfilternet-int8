@@ -3,7 +3,8 @@
  *
  * 处理流程：
  *   WAV 读取 -> audio_api_get_size -> 申请内存池 -> audio_api_init
- *            -> audio_api_process -> WAV 写出 -> audio_api_deinit -> 释放内存池
+ *            -> 逐 hop 调用 audio_api_apply -> audio_api_flush 排空尾部
+ *            -> WAV 写出 -> audio_api_deinit -> 释放内存池
  */
 
 #include <stdint.h>
@@ -13,13 +14,20 @@
 #include <time.h>
 
 #include "audio_api.h"
+#include "audio_error.h"
 #include "audio_mem.h"
 #include "audio_wav_io.h"
 
 /* 打印命令行用法。
  * 参数：prog 为 argv[0]。 */
 static void print_usage(const char *prog) {
-    fprintf(stderr, "usage: %s model_int8.bin input16k.wav output.wav\n", prog);
+    fprintf(stderr,
+            "usage: %s model_int8.bin input16k.wav output.wav "
+            "[block_frames] [ainr_flag] [agc_flag]\n"
+            "  block_frames: 0/省略 = 默认 32 帧（320 ms）\n"
+            "  ainr_flag   : 1 启用降噪（默认）/ 0 旁路\n"
+            "  agc_flag    : 1 启用 AGC / 0 关闭（默认）\n",
+            prog);
 }
 
 /* 申请一块至少 16 字节对齐的内存，返回对齐后指针，并通过 raw 返回原始指针用于释放。
@@ -34,96 +42,145 @@ static void *alloc_aligned_pool(size_t bytes, void **raw) {
     return (void *)addr;
 }
 
+/* 读取 16 kHz 单声道输入，采样率不符直接失败。
+ * 参数：path wav 路径；input/n_samples/sample_rate 输出。
+ * 返回：AUDIO_OK 成功；I/O 失败返回对应错误码；采样率不符返回 AUDIO_APP_ERROR_UNSUPPORTED。 */
+static int load_input(const char *path, float **input, int *n_samples, int *sample_rate) {
+    int ret = audio_wav_read_mono16(path, input, n_samples, sample_rate);
+    if (ret != AUDIO_OK) {
+        return ret;
+    }
+    if (*sample_rate != 16000) {
+        fprintf(stderr, "input must be 16 kHz (got %d). run prepare_test_wavs.py\n",
+                *sample_rate);
+        free(*input);
+        *input = NULL;
+        return AUDIO_APP_ERROR_UNSUPPORTED;
+    }
+    return AUDIO_OK;
+}
+
+/* 逐 hop 送入并排空尾部，产出样本追加到 output。
+ * 参数：api_module 已初始化；input/n_samples 输入；output 输出缓冲（长度 n_samples）；
+ *       produced 输出实际产出样本数。
+ * 返回：AUDIO_OK 成功；各模块错误码原样上抛。 */
+static int run_stream(AudioApi *api_module, const float *input, int n_samples,
+                      float *output, int *produced) {
+    const int hop = audio_api_hop(api_module);
+    if (hop <= 0) return AUDIO_APP_ERROR_PARAM;
+
+    int fed = 0;
+    int produced_total = 0;
+    while (fed < n_samples) {
+        int count = n_samples - fed;
+        if (count > hop) count = hop;
+        const int got = audio_api_apply(api_module, input + fed, count,
+                                        output + produced_total);
+        if (got < 0) return got;
+        fed += count;
+        produced_total += got;
+    }
+    while (produced_total < n_samples) {
+        const int got = audio_api_flush(api_module, output + produced_total,
+                                        n_samples - produced_total);
+        if (got < 0) return got;
+        if (got == 0) break;
+        produced_total += got;
+    }
+    *produced = produced_total;
+    return AUDIO_OK;
+}
+
+/* 跑一遍完整流水线并写出 wav。
+ * 参数：api_module 已初始化；input/n_samples 输入；sample_rate 采样率；
+ *       out_path 输出路径。
+ * 返回：AUDIO_OK 成功；处理或写盘失败返回对应错误码。 */
+static int process_and_write(AudioApi *api_module, const float *input, int n_samples,
+                             int sample_rate, const char *out_path) {
+    float *output = (float *)malloc((size_t)n_samples * sizeof(float));
+    if (!output) return AUDIO_APP_ERROR_MEM;
+
+    const double t0 = (double)clock() / (double)CLOCKS_PER_SEC;
+    int produced = 0;
+    int ret = run_stream(api_module, input, n_samples, output, &produced);
+    const double t1 = (double)clock() / (double)CLOCKS_PER_SEC;
+    if (ret != AUDIO_OK) {
+        free(output);
+        return ret;
+    }
+    if (produced != n_samples) {
+        fprintf(stderr, "sample count mismatch: produced %d, expected %d\n", produced,
+                n_samples);
+        free(output);
+        return AUDIO_APP_ERROR_STATE;
+    }
+    printf("time: process=%.3fs  (%.2fs audio, %d hops)\n", t1 - t0,
+           (double)n_samples / (double)sample_rate,
+           (n_samples + audio_api_hop(api_module) - 1) / audio_api_hop(api_module));
+    ret = audio_wav_write_mono16(out_path, output, n_samples, sample_rate);
+    if (ret != AUDIO_OK) {
+        free(output);
+        return ret;
+    }
+    printf("wrote %s\n", out_path);
+    free(output);
+    return AUDIO_OK;
+}
+
 /* 程序入口：解析参数、准备音频、通过 API 完成降噪并输出 wav。
  * 参数：argc/argv 标准命令行参数。
- * 返回：0 成功；1 参数或运行错误。 */
+ * 返回：EXIT_SUCCESS 成功；EXIT_FAILURE 参数或运行错误。 */
 int main(int argc, char **argv) {
     if (argc < 4) {
         print_usage(argv[0]);
-        return 1;
+        return EXIT_FAILURE;
     }
-    const char *model_path = argv[1];
-    const char *in_path = argv[2];
-    const char *out_path = argv[3];
-
-    /* 1) 读取 16 kHz 单声道 PCM16 输入 */
     float *input = NULL;
-    int n_samples = 0, sr = 0;
-    if (audio_wav_read_mono16(in_path, &input, &n_samples, &sr) != 0) return 1;
-    if (sr != 16000) {
-        fprintf(stderr, "input must be 16 kHz (got %d). run prepare_test_wavs.py\n", sr);
-        free(input);
-        return 1;
+    int n_samples = 0, sample_rate = 0;
+    int ret = load_input(argv[2], &input, &n_samples, &sample_rate);
+    if (ret != AUDIO_OK) {
+        fprintf(stderr, "read input failed: %s\n", audio_error_str(ret));
+        return EXIT_FAILURE;
     }
 
-    /* 2) 查询完整流水线所需内存池大小 */
     AudioApiConfig cfg;
-    cfg.model_path = model_path;
+    cfg.model_path = argv[1];
     cfg.max_samples = n_samples;
     cfg.block_frames = argc > 4 ? atoi(argv[4]) : 0; /* 0 = 默认 32 帧/块 */
+    cfg.ainr_flag = argc > 5 ? atoi(argv[5]) : 1;    /* 默认启用降噪 */
+    cfg.agc_flag = argc > 6 ? atoi(argv[6]) : 0;     /* 默认关闭 AGC */
+
     size_t pool_bytes = 0;
-    if (audio_api_get_size(&cfg, &pool_bytes) != 0) {
-        fprintf(stderr, "audio_api_get_size failed\n");
+    ret = audio_api_get_size(&cfg, &pool_bytes);
+    if (ret != AUDIO_OK) {
+        fprintf(stderr, "audio_api_get_size failed: %s\n", audio_error_str(ret));
         free(input);
-        return 1;
+        return EXIT_FAILURE;
     }
     printf("pool: %.1f KB (constant, independent of %d samples)\n",
            (double)pool_bytes / 1024.0, n_samples);
+    printf("flags: ainr=%d agc=%d block_frames=%d\n", cfg.ainr_flag, cfg.agc_flag,
+           cfg.block_frames > 0 ? cfg.block_frames : 32);
 
-    /* 3) 一次性申请连续内存池（避免运行期碎片化） */
     void *raw_pool = NULL;
     void *pool = alloc_aligned_pool(pool_bytes, &raw_pool);
     if (!pool) {
         fprintf(stderr, "out of memory for pool\n");
         free(input);
-        return 1;
+        return EXIT_FAILURE;
     }
 
-    /* 4) 初始化所有模块（参数加载 + 内存统一切分） */
-    AudioApi *api = NULL;
-    if (audio_api_init(&api, pool, pool_bytes, &cfg) != 0) {
-        fprintf(stderr, "audio_api_init failed\n");
-        free(raw_pool);
-        free(input);
-        return 1;
+    AudioApi *api_module = NULL;
+    ret = audio_api_init(&api_module, pool, pool_bytes, &cfg);
+    if (ret == AUDIO_OK) {
+        ret = process_and_write(api_module, input, n_samples, sample_rate, argv[3]);
     }
-
-    float *output = (float *)malloc((size_t)n_samples * sizeof(float));
-    if (!output) {
-        audio_api_deinit(api);
-        free(raw_pool);
-        free(input);
-        return 1;
-    }
-
-    /* 5) 整段降噪处理（STFT -> int8 AINR -> iSTFT） */
-    double t0 = (double)clock() / (double)CLOCKS_PER_SEC;
-    int rc = audio_api_process(api, input, n_samples, output);
-    double t1 = (double)clock() / (double)CLOCKS_PER_SEC;
-    if (rc != 0) {
-        fprintf(stderr, "audio_api_process failed\n");
-        free(output);
-        audio_api_deinit(api);
-        free(raw_pool);
-        free(input);
-        return 1;
-    }
-    printf("time: process=%.3fs  (%.2fs audio)\n", t1 - t0, (double)n_samples / sr);
-
-    /* 6) 写出 16 kHz PCM16 结果 */
-    if (audio_wav_write_mono16(out_path, output, n_samples, sr) != 0) {
-        free(output);
-        audio_api_deinit(api);
-        free(raw_pool);
-        free(input);
-        return 1;
-    }
-    printf("wrote %s\n", out_path);
-
-    /* 7) 反初始化并统一释放内存池 */
-    audio_api_deinit(api);
+    if (api_module) audio_api_deinit(api_module);
     free(raw_pool);
     free(input);
-    free(output);
-    return 0;
+    if (ret != AUDIO_OK) {
+        fprintf(stderr, "process failed: %s (code %d)\n", audio_error_str(ret), ret);
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
 }

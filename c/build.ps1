@@ -18,14 +18,16 @@ $sources = @(
     "src\audio_main.c",
     "src\api\audio_api.c",
     "src\common\audio_common.c",
+    "src\common\audio_error.c",
     "src\common\audio_mem.c",
     "src\common\audio_wav_io.c",
     "src\fft\audio_fft_core.c",
     "src\fft\audio_fft_stft.c",
     "src\ainr\audio_ainr_nn.c",
-    "src\ainr\audio_ainr_model.c"
+    "src\ainr\audio_ainr_model.c",
+    "src\agc\audio_agc.c"
 )
-cl /nologo /O2 /openmp /utf-8 /W3 /Isrc /Isrc\api /Isrc\common /Isrc\fft /Isrc\ainr /Fobuild\ $sources /Febuild\audio_denoise.exe
+cl /nologo /O2 /openmp /utf-8 /W3 /Isrc /Isrc\api /Isrc\common /Isrc\fft /Isrc\ainr /Isrc\agc /Fobuild\ $sources /Febuild\audio_denoise.exe
 $code = $LASTEXITCODE
 Pop-Location
 if ($code -ne 0) { throw "compile failed" }
